@@ -34,6 +34,8 @@ You can use ``apt`` on the following platforms:
 
 - Debian GNU/Linux trixie
 - Ubuntu 22.04
+- Ubuntu 24.04
+- Ubuntu 26.04
 
 Prepare the Apache Arrow APT repository:
 

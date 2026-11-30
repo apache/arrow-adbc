@@ -169,7 +169,8 @@ test_apt() {
     verify_type=staging-${verify_type}
   fi
   for target in "debian:trixie" \
-                "ubuntu:jammy"; do \
+                "ubuntu:jammy" \
+                "ubuntu:resolute"; do \
     show_info "Verifying ${target}..."
     if ! docker run \
 	   --rm \
