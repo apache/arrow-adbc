@@ -31,6 +31,8 @@ G_BEGIN_DECLS
  *   data; error if the table does not exist (%GADBC_ERROR_NOT_FOUND)
  *   or does not match the schema of the data to append
  *   (%GADBC_ERROR_ALREADY_EXISTS).
+ * @GADBC_INGEST_MODE_REPLACE: Create the table and insert data; drop
+ *   the original table if it already exists.
  *
  * Whether to create (the default) or append on bulk insert.
  *
@@ -39,6 +41,7 @@ G_BEGIN_DECLS
 typedef enum {
   GADBC_INGEST_MODE_CREATE,
   GADBC_INGEST_MODE_APPEND,
+  GADBC_INGEST_MODE_REPLACE,
 } GADBCIngestMode;
 
 #define GADBC_TYPE_STATEMENT (gadbc_statement_get_type())
