@@ -34,7 +34,7 @@ G_BEGIN_DECLS
  * @GADBC_INGEST_MODE_REPLACE: Create the table and insert data; drop
  *   the original table if it already exists.
  *
- * Whether to create (the default) or append on bulk insert.
+ * Whether to create (the default), append or replace on bulk insert.
  *
  * Since: 0.4.0
  */
