@@ -167,6 +167,7 @@ The ``mode`` parameter can be:
 - ``:create`` - Create a new table (default)
 - ``:append`` - Append to an existing table
 - ``:replace`` - Replace an existing table
+- ``:create_append`` - Create a new table or append to an existing table
 
 Getting Database/Driver Metadata
 =================================

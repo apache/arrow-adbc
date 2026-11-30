@@ -117,6 +117,25 @@ class ConnectionTest < Test::Unit::TestCase
                      new_result,
                    ])
     end
+
+    def test_mode_create_append
+      numbers1 = Arrow::Int64Array.new([10, 20, 30])
+      numbers2 = Arrow::Int64Array.new([40, 50])
+      table1 = Arrow::Table.new(number: numbers1)
+      table2 = Arrow::Table.new(number: numbers2)
+      @connection.ingest("data", table1, mode: :create_append)
+      created_result, = @connection.query("SELECT * FROM data")
+      @connection.ingest("data", table2, mode: :create_append)
+      appended_result, = @connection.query("SELECT * FROM data")
+      assert_equal([
+                     table1,
+                     table1.concatenate([table2]),
+                   ],
+                   [
+                     created_result,
+                     appended_result,
+                   ])
+    end
   end
 
   sub_test_case("#info") do
