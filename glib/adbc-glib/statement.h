@@ -76,6 +76,9 @@ gboolean gadbc_statement_set_ingest_target_table(GADBCStatement* statement,
 GADBC_AVAILABLE_IN_0_4
 gboolean gadbc_statement_set_ingest_mode(GADBCStatement* statement, GADBCIngestMode mode,
                                          GError** error);
+GADBC_AVAILABLE_IN_1_14
+gboolean gadbc_statement_set_ingest_temporary(GADBCStatement* statement,
+                                              gboolean temporary, GError** error);
 GADBC_AVAILABLE_IN_0_4
 gboolean gadbc_statement_prepare(GADBCStatement* statement, GError** error);
 GADBC_AVAILABLE_IN_1_8

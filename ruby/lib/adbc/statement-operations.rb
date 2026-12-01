@@ -17,9 +17,10 @@
 
 module ADBC
   module StatementOperations
-    def ingest(table_name, values, mode: :create)
+    def ingest(table_name, values, mode: :create, temporary: nil)
       self.ingest_target_table = table_name
       self.ingest_mode = mode
+      self.ingest_temporary = temporary unless temporary.nil?
       bind(values) do
         execute(need_result: false)
       end

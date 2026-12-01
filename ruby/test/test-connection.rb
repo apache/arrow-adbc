@@ -136,6 +136,27 @@ class ConnectionTest < Test::Unit::TestCase
                      appended_result,
                    ])
     end
+
+    def test_temporary
+      numbers = Arrow::Int64Array.new([10, 20, 30])
+      input_table = Arrow::Table.new(number: numbers)
+      temporary_tables_sql = "SELECT name FROM sqlite_temp_master"
+      main_tables_sql = "SELECT name FROM main.sqlite_master"
+      old_temporary_tables, = @connection.query(temporary_tables_sql)
+      @connection.ingest("data", input_table, temporary: true)
+      new_temporary_tables, = @connection.query(temporary_tables_sql)
+      main_tables, = @connection.query(main_tables_sql)
+      assert_equal([
+                     [],
+                     [["data"]],
+                     [],
+                   ],
+                   [
+                     old_temporary_tables.raw_records,
+                     new_temporary_tables.raw_records,
+                     main_tables.raw_records,
+                   ])
+    end
   end
 
   sub_test_case("#info") do
