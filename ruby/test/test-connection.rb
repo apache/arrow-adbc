@@ -98,6 +98,25 @@ class ConnectionTest < Test::Unit::TestCase
                      n_rows_affected,
                    ])
     end
+
+    def test_mode_replace
+      numbers = Arrow::Int64Array.new([10, 20, 30])
+      names = Arrow::StringArray.new(["a", "b"])
+      old_table = Arrow::Table.new(number: numbers)
+      new_table = Arrow::Table.new(name: names)
+      @connection.ingest("data", old_table)
+      old_result, = @connection.query("SELECT * FROM data")
+      @connection.ingest("data", new_table, mode: :replace)
+      new_result, = @connection.query("SELECT * FROM data")
+      assert_equal([
+                     old_table,
+                     new_table,
+                   ],
+                   [
+                     old_result,
+                     new_result,
+                   ])
+    end
   end
 
   sub_test_case("#info") do

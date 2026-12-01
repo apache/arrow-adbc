@@ -258,6 +258,9 @@ gboolean gadbc_statement_set_ingest_mode(GADBCStatement* statement, GADBCIngestM
     case GADBC_INGEST_MODE_APPEND:
       mode_value = ADBC_INGEST_OPTION_MODE_APPEND;
       break;
+    case GADBC_INGEST_MODE_REPLACE:
+      mode_value = ADBC_INGEST_OPTION_MODE_REPLACE;
+      break;
     default:
       break;
   }
