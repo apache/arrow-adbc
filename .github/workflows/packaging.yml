@@ -467,6 +467,9 @@ jobs:
           password: ${{ github.token }}
 
       - name: Build
+        env:
+          DEBFULLNAME: The Apache Software Foundation
+          DEBEMAIL: dev@arrow.apache.org
         run: |
           pushd adbc/ci/linux-packages
           if [ "${GITHUB_REF_TYPE}" != "tag" ]; then
