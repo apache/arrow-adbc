@@ -272,6 +272,26 @@ gboolean gadbc_statement_set_ingest_mode(GADBCStatement* statement, GADBCIngestM
 }
 
 /**
+ * gadbc_statement_set_ingest_temporary:
+ * @statement: A #GADBCStatement.
+ * @temporary: Whether into ingest to a temporary table or not.
+ * @error: (out) (optional): Return location for a #GError or %NULL.
+ *
+ * Set whether to use a temporary table for ingestion on a statement.
+ *
+ * Returns: %TRUE if this is set successfully, %FALSE otherwise.
+ *
+ * Since: 1.14.0
+ */
+gboolean gadbc_statement_set_ingest_temporary(GADBCStatement* statement,
+                                              gboolean temporary, GError** error) {
+  const gchar* context = "[adbc][statement][set-ingest-temporary]";
+  return gadbc_statement_set_option_internal(
+      statement, ADBC_INGEST_OPTION_TEMPORARY,
+      temporary ? ADBC_OPTION_VALUE_ENABLED : ADBC_OPTION_VALUE_DISABLED, context, error);
+}
+
+/**
  * gadbc_statement_prepare:
  * @statement: A #GADBCStatement.
  * @error: (out) (optional): Return location for a #GError or %NULL.
