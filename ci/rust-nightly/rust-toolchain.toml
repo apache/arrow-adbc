@@ -16,6 +16,6 @@
 # under the License.
 
 [toolchain]
-channel = "nightly-2026-11-24"
+channel = "nightly-2026-12-01"
 profile = "minimal"
 components = ["clippy"]
