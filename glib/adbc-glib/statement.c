@@ -274,7 +274,7 @@ gboolean gadbc_statement_set_ingest_mode(GADBCStatement* statement, GADBCIngestM
 /**
  * gadbc_statement_set_ingest_temporary:
  * @statement: A #GADBCStatement.
- * @temporary: Whether to ingest to a temporary table or not.
+ * @temporary: Whether into ingest to a temporary table or not.
  * @error: (out) (optional): Return location for a #GError or %NULL.
  *
  * Set whether to use a temporary table for ingestion on a statement.
