@@ -272,6 +272,25 @@ gboolean gadbc_statement_set_ingest_mode(GADBCStatement* statement, GADBCIngestM
 }
 
 /**
+ * gadbc_statement_set_ingest_target_catalog:
+ * @statement: A #GADBCStatement.
+ * @catalog: A catalog name of the table to be ingested.
+ * @error: (out) (optional): Return location for a #GError or %NULL.
+ *
+ * Set an ingest target catalog name on a statement.
+ *
+ * Returns: %TRUE if catalog is set successfully, %FALSE otherwise.
+ *
+ * Since: 1.14.0
+ */
+gboolean gadbc_statement_set_ingest_target_catalog(GADBCStatement* statement,
+                                                   const gchar* catalog, GError** error) {
+  const gchar* context = "[adbc][statement][set-ingest-target-catalog]";
+  return gadbc_statement_set_option_internal(statement, ADBC_INGEST_OPTION_TARGET_CATALOG,
+                                             catalog, context, error);
+}
+
+/**
  * gadbc_statement_set_ingest_temporary:
  * @statement: A #GADBCStatement.
  * @temporary: Whether into ingest to a temporary table or not.
