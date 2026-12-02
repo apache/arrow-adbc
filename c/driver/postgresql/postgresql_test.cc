@@ -783,6 +783,48 @@ TEST_F(PostgresConnectionTest, GetObjectsTableTypesFilter) {
   ASSERT_NE(view, nullptr) << "did not find view adbc_table_types_view_test";
 }
 
+TEST_F(PostgresConnectionTest, GetObjectsLegacyAndJdbcTableTypeFilters) {
+  ASSERT_THAT(AdbcConnectionNew(&connection, &error), IsOkStatus(&error));
+  ASSERT_THAT(AdbcConnectionInit(&connection, &database, &error), IsOkStatus(&error));
+  auto check = [&](const char* schema_filter, const char* schema, const char* name,
+                   std::vector<const char*> filters, const char* expected) {
+    SCOPED_TRACE(::testing::Message() << schema << "." << name << " filters "
+                                      << ::testing::PrintToString(filters));
+    filters.push_back(nullptr);
+    adbc_validation::StreamReader reader;
+    ASSERT_THAT(AdbcConnectionGetObjects(&connection, ADBC_OBJECT_DEPTH_TABLES,
+                                         "postgres", schema_filter, name, filters.data(),
+                                         nullptr, &reader.stream.value, &error),
+                IsOkStatus(&error));
+    ASSERT_NO_FATAL_FAILURE(reader.GetSchema());
+    ASSERT_NO_FATAL_FAILURE(reader.Next());
+    auto objects = adbc_validation::GetObjectsReader{&reader.array_view.value};
+    ASSERT_NE(*objects, nullptr);
+    auto* table =
+        InternalAdbcGetObjectsDataGetTableByName(*objects, "postgres", schema, name);
+    if (expected) {
+      ASSERT_NE(table, nullptr);
+      EXPECT_EQ(std::string_view(table->table_type.data, table->table_type.size_bytes),
+                expected);
+    } else {
+      EXPECT_EQ(table, nullptr);
+    }
+  };
+  check("information_schema", "information_schema", "tables", {}, "SYSTEM VIEW");
+  check("information_schema", "information_schema", "tables", {"view"}, "SYSTEM VIEW");
+  check("information_schema", "information_schema", "tables", {"VIEW"}, nullptr);
+  check("pg_catalog", "pg_catalog", "pg_class", {}, "SYSTEM TABLE");
+  check("pg_catalog", "pg_catalog", "pg_class", {"SYSTEM TABLE"}, "SYSTEM TABLE");
+  check("pg_catalog", "pg_catalog", "pg_class", {"SYSTEM VIEW"}, nullptr);
+  check("pg_catalog", "pg_catalog", "pg_views", {"SYSTEM VIEW"}, "SYSTEM VIEW");
+  check("information_schema", "information_schema", "tables", {"SYSTEM VIEW"},
+        "SYSTEM VIEW");
+  check("%", "information_schema", "tables", {"view", "SYSTEM VIEW"}, "SYSTEM VIEW");
+  check("pg_catalog", "pg_catalog", "pg_class", {"table"}, "SYSTEM TABLE");
+  check("pg_catalog", "pg_catalog", "pg_class", {"TABLE"}, nullptr);
+  check("pg_catalog", "pg_catalog", "pg_class", {"unknown"}, nullptr);
+}
+
 TEST_F(PostgresConnectionTest, MetadataSetCurrentDbSchema) {
   ASSERT_THAT(AdbcConnectionNew(&connection, &error), IsOkStatus(&error));
   ASSERT_THAT(AdbcConnectionInit(&connection, &database, &error), IsOkStatus(&error));
