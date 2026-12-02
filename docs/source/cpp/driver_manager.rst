@@ -32,10 +32,10 @@ conda-forge:
 
 You can use ``apt`` on the following platforms:
 
-- Debian GNU/Linux trixie
-- Ubuntu 22.04
-- Ubuntu 24.04
-- Ubuntu 26.04
+- Debian GNU/Linux 13 ("trixie")
+- Ubuntu 22.04 ("jammy")
+- Ubuntu 24.04 ("noble")
+- Ubuntu 26.04 ("resolute")
 
 Prepare the Apache Arrow APT repository:
 
