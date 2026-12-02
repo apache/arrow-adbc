@@ -170,6 +170,7 @@ test_apt() {
   fi
   for target in "debian:trixie" \
                 "ubuntu:jammy" \
+                "ubuntu:noble"; do \
                 "ubuntu:resolute"; do \
     show_info "Verifying ${target}..."
     if ! docker run \
