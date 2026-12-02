@@ -23,9 +23,13 @@ module ADBC
       end
     end
 
-    def ingest(table_name, values, mode: :create, temporary: nil)
+    def ingest(table_name, values, mode: :create, catalog: nil, temporary: nil)
       open_statement do |statement|
-        statement.ingest(table_name, values, mode: mode, temporary: temporary)
+        statement.ingest(table_name,
+                         values,
+                         mode: mode,
+                         catalog: catalog,
+                         temporary: temporary)
       end
     end
 

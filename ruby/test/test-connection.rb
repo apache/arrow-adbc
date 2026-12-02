@@ -157,6 +157,28 @@ class ConnectionTest < Test::Unit::TestCase
                      main_tables.raw_records,
                    ])
     end
+
+    def test_catalog
+      numbers = Arrow::Int64Array.new([10, 20, 30])
+      input_table = Arrow::Table.new(number: numbers)
+      @connection.query("ATTACH DATABASE ':memory:' AS other")
+      other_tables_sql = "SELECT name FROM other.sqlite_master"
+      main_tables_sql = "SELECT name FROM main.sqlite_master"
+      old_other_tables, = @connection.query(other_tables_sql)
+      @connection.ingest("data", input_table, catalog: "other")
+      new_other_tables, = @connection.query(other_tables_sql)
+      main_tables, = @connection.query(main_tables_sql)
+      assert_equal([
+                     [],
+                     [["data"]],
+                     [],
+                   ],
+                   [
+                     old_other_tables.raw_records,
+                     new_other_tables.raw_records,
+                     main_tables.raw_records,
+                   ])
+    end
   end
 
   sub_test_case("#info") do
