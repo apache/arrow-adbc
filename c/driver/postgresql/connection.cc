@@ -80,10 +80,7 @@ static const char* kCatalogQueryAll = "SELECT datname FROM pg_catalog.pg_databas
 // because it will always be the currently connected database.
 static const char* kSchemaQueryAll =
     "SELECT nspname FROM pg_catalog.pg_namespace WHERE "
-    "NOT pg_catalog.pg_is_other_temp_schema(oid) "
-    "AND (nspname !~ '^pg_toast_temp_' OR nspname = "
-    "(SELECT replace(nspname, 'pg_temp_', 'pg_toast_temp_') "
-    "FROM pg_catalog.pg_namespace WHERE oid = pg_catalog.pg_my_temp_schema()))";
+    "NOT pg_catalog.pg_is_other_temp_schema(oid)";
 
 // Parameterized on schema_name and relkind. Bind the kinds as a PostgreSQL array
 // literal, e.g. {"r","v"}.
