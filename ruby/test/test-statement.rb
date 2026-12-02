@@ -32,6 +32,30 @@ class StatementTest < Test::Unit::TestCase
     end
   end
 
+  test("#execute: other threads run") do
+    ticks = 0
+    ticker = Thread.new do
+      loop do
+        ticks += 1
+        sleep(0.001)
+      end
+    end
+    begin
+      @statement.query(<<-SQL)
+WITH RECURSIVE n(i) AS (
+  SELECT 1
+  UNION ALL
+  SELECT i + 1 FROM n WHERE i < 5000000
+)
+SELECT count(*) FROM n
+      SQL
+    ensure
+      ticker.kill
+      ticker.join
+    end
+    assert_operator(ticks, :>, 10)
+  end
+
   test("#parameter_schema") do
     @statement.sql_query = "SELECT ?"
     @statement.prepare
