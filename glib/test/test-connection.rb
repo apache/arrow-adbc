@@ -505,6 +505,30 @@ class ConnectionTest < Test::Unit::TestCase
     end
   end
 
+  sub_test_case("#get_option") do
+    def test_found
+      assert_equal("public",
+                   @connection.get_option("adbc.connection.db_schema"))
+    end
+
+    def test_not_found
+      assert_raise(ADBC::Error::NotFound) do
+        @connection.get_option("nonexistent")
+      end
+    end
+
+    def test_long_value
+      connection = ADBC::Connection.new
+      begin
+        value = "a" * 257
+        connection.set_option("key", value)
+        assert_equal(value, connection.get_option("key"))
+      ensure
+        connection.release
+      end
+    end
+  end
+
   def test_read_only
     open_connection do |connection|
       message =

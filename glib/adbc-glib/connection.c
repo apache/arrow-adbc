@@ -229,6 +229,51 @@ gboolean gadbc_connection_set_option(GADBCConnection* connection, const gchar* k
 }
 
 /**
+ * gadbc_connection_get_option:
+ * @connection: A #GADBCConnection.
+ * @key: An option key.
+ * @error: (nullable): Return location for a #GError or %NULL.
+ *
+ * Returns: (nullable):
+ *   The option value or %NULL on error.
+ *
+ *   It should be freed with g_free() when no longer needed.
+ *
+ * Since: 1.14.0
+ */
+gchar* gadbc_connection_get_option(GADBCConnection* connection, const gchar* key,
+                                   GError** error) {
+  const gchar* context = "[adbc][connection][get-option]";
+  struct AdbcConnection* adbc_connection =
+      gadbc_connection_get_raw(connection, context, error);
+  if (!adbc_connection) {
+    return NULL;
+  }
+  size_t length = 256;
+  gchar* value = g_new0(gchar, length);
+  for (gint i = 0; i < 2; i++) {
+    size_t capacity = length;
+    struct AdbcError adbc_error = {};
+    AdbcStatusCode status_code =
+        AdbcConnectionGetOption(adbc_connection, key, value, &length, &adbc_error);
+    if (!gadbc_error_check(error, status_code, &adbc_error, context)) {
+      g_free(value);
+      return NULL;
+    }
+    if (length <= capacity) {
+      return value;
+    }
+    if (i == 0) {
+      value = g_realloc(value, length);
+    }
+  }
+  g_free(value);
+  g_set_error(error, GADBC_ERROR, GADBC_ERROR_INVALID_STATE,
+              "%s option length changed while reading", context);
+  return NULL;
+}
+
+/**
  * gadbc_connection_set_auto_commit:
  * @connection: A #GADBCConnection.
  * @auto_commit: Whether auto commit is enabled or not.
