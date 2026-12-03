@@ -53,7 +53,9 @@ SELECT count(*) FROM n
       ticker.kill
       ticker.join
     end
-    assert_operator(ticks, :>, 10)
+    assert do
+      ticks > 10
+    end
   end
 
   test("#parameter_schema") do
