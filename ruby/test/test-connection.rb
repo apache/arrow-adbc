@@ -179,6 +179,14 @@ class ConnectionTest < Test::Unit::TestCase
                      main_tables.raw_records,
                    ])
     end
+
+    def test_db_schema
+      numbers = Arrow::Int64Array.new([10, 20, 30])
+      input_table = Arrow::Table.new(number: numbers)
+      assert_raise(ADBC::Error::NotImplemented) do
+        @connection.ingest("data", input_table, db_schema: "other")
+      end
+    end
   end
 
   sub_test_case("#info") do

@@ -291,6 +291,26 @@ gboolean gadbc_statement_set_ingest_target_catalog(GADBCStatement* statement,
 }
 
 /**
+ * gadbc_statement_set_ingest_target_db_schema:
+ * @statement: A #GADBCStatement.
+ * @db_schema: A database schema name of the table to be ingested.
+ * @error: (out) (optional): Return location for a #GError or %NULL.
+ *
+ * Set an ingest target database schema name on a statement.
+ *
+ * Returns: %TRUE if database schema is set successfully, %FALSE otherwise.
+ *
+ * Since: 1.14.0
+ */
+gboolean gadbc_statement_set_ingest_target_db_schema(GADBCStatement* statement,
+                                                     const gchar* db_schema,
+                                                     GError** error) {
+  const gchar* context = "[adbc][statement][set-ingest-target-db-schema]";
+  return gadbc_statement_set_option_internal(
+      statement, ADBC_INGEST_OPTION_TARGET_DB_SCHEMA, db_schema, context, error);
+}
+
+/**
  * gadbc_statement_set_ingest_temporary:
  * @statement: A #GADBCStatement.
  * @temporary: Whether into ingest to a temporary table or not.

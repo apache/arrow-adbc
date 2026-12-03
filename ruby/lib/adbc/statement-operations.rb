@@ -17,10 +17,16 @@
 
 module ADBC
   module StatementOperations
-    def ingest(table_name, values, mode: :create, catalog: nil, temporary: nil)
+    def ingest(table_name,
+               values,
+               mode: :create,
+               catalog: nil,
+               db_schema: nil,
+               temporary: nil)
       self.ingest_target_table = table_name
       self.ingest_mode = mode
       self.ingest_target_catalog = catalog unless catalog.nil?
+      self.ingest_target_db_schema = db_schema unless db_schema.nil?
       self.ingest_temporary = temporary unless temporary.nil?
       bind(values) do
         execute(need_result: false)
