@@ -86,16 +86,20 @@ class ArrowConnectionTest < Test::Unit::TestCase
       Arrow::Field.new("table_type", :string, false),
     ]
     schema = Arrow::Schema.new(fields)
-    table_types = Arrow::StringArray.new([
-                                           "partitioned_table",
-                                           "foreign_table",
-                                           "toast_table",
-                                           "materialized_view",
-                                           "view",
-                                           "table",
-                                         ])
-    assert_equal(Arrow::Table.new(schema, [table_types]),
-                 table)
+    assert_equal(schema, table.schema)
+    assert_equal([
+                   "FOREIGN TABLE",
+                   "MATERIALIZED VIEW",
+                   "PARTITIONED TABLE",
+                   "SYSTEM TABLE",
+                   "SYSTEM TOAST TABLE",
+                   "SYSTEM VIEW",
+                   "TABLE",
+                   "TEMPORARY TABLE",
+                   "TEMPORARY VIEW",
+                   "VIEW",
+                 ],
+                 table.raw_records.flatten.sort)
   end
 
   def test_statistics

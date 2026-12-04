@@ -22,6 +22,7 @@
 
 #include "connection.h"
 
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <cinttypes>
@@ -29,7 +30,6 @@
 #include <cstring>
 #include <memory>
 #include <optional>
-#include <sstream>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -63,9 +63,16 @@ static const uint32_t kSupportedInfoCodes[] = {
     ADBC_INFO_DRIVER_ARROW_VERSION, ADBC_INFO_DRIVER_ADBC_VERSION,
 };
 
-static const std::unordered_map<std::string, std::string> kPgTableTypes = {
-    {"table", "r"},       {"view", "v"},          {"materialized_view", "m"},
-    {"toast_table", "t"}, {"foreign_table", "f"}, {"partitioned_table", "p"}};
+static const std::vector<std::string> kPgTableTypes = {"TABLE",
+                                                       "VIEW",
+                                                       "MATERIALIZED VIEW",
+                                                       "FOREIGN TABLE",
+                                                       "PARTITIONED TABLE",
+                                                       "SYSTEM TABLE",
+                                                       "SYSTEM VIEW",
+                                                       "SYSTEM TOAST TABLE",
+                                                       "TEMPORARY TABLE",
+                                                       "TEMPORARY VIEW"};
 
 static const char* kCatalogQueryAll = "SELECT datname FROM pg_catalog.pg_database";
 
@@ -73,22 +80,17 @@ static const char* kCatalogQueryAll = "SELECT datname FROM pg_catalog.pg_databas
 // because it will always be the currently connected database.
 static const char* kSchemaQueryAll =
     "SELECT nspname FROM pg_catalog.pg_namespace WHERE "
-    "(nspname !~ '^pg_' OR oid = pg_my_temp_schema()) "
-    "AND nspname <> 'information_schema'";
+    "NOT pg_catalog.pg_is_other_temp_schema(oid)";
 
-// Parameterized on schema_name, relkind
-// Note that when binding relkind as a string it must look like {"r", "v", ...}
-// (i.e., double quotes). Binding a binary list<string> element also works.
+// Parameterized on schema_name and relkind. Bind the kinds as a PostgreSQL array
+// literal, e.g. {"r","v"}.
 // Don't use pg_table_is_visible(): it is search_path-dependent and would hide tables
 // in non-current schemas even when GetObjects is called with a schema filter.
-static const char* kTablesQueryAll =
-    "SELECT c.relname, CASE c.relkind WHEN 'r' THEN 'table' WHEN 'v' THEN 'view' "
-    "WHEN 'm' THEN 'materialized view' WHEN 't' THEN 'TOAST table' "
-    "WHEN 'f' THEN 'foreign table' WHEN 'p' THEN 'partitioned table' END "
-    "AS reltype FROM pg_catalog.pg_class c "
-    "LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
-    "WHERE n.nspname = $1 AND c.relkind = "
-    "ANY($2)";
+static const char* kTablesQueryAll = R"sql(
+    SELECT c.relname, c.relkind FROM pg_catalog.pg_class c
+    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = $1 AND c.relkind = ANY($2)
+)sql";
 
 // Parameterized on schema_name, table_name
 static const char* kColumnsQueryAll =
@@ -100,7 +102,7 @@ static const char* kColumnsQueryAll =
     "INNER JOIN pg_catalog.pg_namespace AS nsp ON nsp.oid = cls.relnamespace "
     "INNER JOIN pg_catalog.pg_type AS typ ON attr.atttypid = typ.oid "
     "WHERE attr.attnum > 0 AND NOT attr.attisdropped "
-    "AND nsp.nspname LIKE $1 AND cls.relname LIKE $2";
+    "AND nsp.nspname = $1 AND cls.relname = $2";
 
 // Parameterized on schema_name, table_name
 static const char* kConstraintsQueryAll =
@@ -250,7 +252,24 @@ class PostgresGetObjectsHelper : public adbc::driver::GetObjectsHelper {
   Status LoadTables(std::string_view catalog, std::string_view schema,
                     std::optional<std::string_view> table_filter,
                     const std::vector<std::string_view>& table_types) override {
-    std::string table_types_bind = TableTypesArrayLiteral(table_types);
+    const bool system = schema == "pg_catalog" || schema == "information_schema";
+    const bool temporary = schema.substr(0, 8) == "pg_temp_";
+    std::string table_types_bind = "{";
+    selected_types_.clear();
+    for (const auto& type : kRelationKinds) {
+      const auto label = temporary ? type.temporary : (system ? type.system : type.label);
+      const auto matches = [&](std::string_view filter) {
+        return filter == label || filter == type.legacy || filter == type.old_display;
+      };
+      if (!table_types.empty() &&
+          std::none_of(table_types.begin(), table_types.end(), matches)) {
+        continue;
+      }
+      if (!selected_types_.empty()) table_types_bind += ",";
+      table_types_bind += type.kind;
+      selected_types_.emplace(type.kind, label);
+    }
+    table_types_bind += "}";
 
     if (table_filter.has_value()) {
       UNWRAP_STATUS(some_tables_.Execute(
@@ -270,7 +289,7 @@ class PostgresGetObjectsHelper : public adbc::driver::GetObjectsHelper {
       return std::nullopt;
     }
 
-    return Table{next_table_[0].value(), next_table_[1].value()};
+    return Table{next_table_[0].value(), selected_types_.at(next_table_[1].value())};
   }
 
   Status LoadColumns(std::string_view catalog, std::string_view schema,
@@ -401,12 +420,12 @@ class PostgresGetObjectsHelper : public adbc::driver::GetObjectsHelper {
 
   // Parameterized on schema_name
   static std::string SchemaQuery() {
-    return std::string(kSchemaQueryAll) + " AND nspname = $1";
+    return std::string(kSchemaQueryAll) + " AND nspname LIKE $1";
   }
 
   // Parameterized on schema_name, relkind, table_name
   static std::string TablesQuery() {
-    return std::string(kTablesQueryAll) + " AND c.relname LIKE $3";
+    return std::string(kTablesQueryAll) + " AND relname LIKE $3";
   }
 
   // Parameterized on schema_name, table_name, column_name
@@ -419,39 +438,22 @@ class PostgresGetObjectsHelper : public adbc::driver::GetObjectsHelper {
     return std::string(kConstraintsQueryAll) + " WHERE conname LIKE $3";
   }
 
-  std::string TableTypesArrayLiteral(const std::vector<std::string_view>& table_types) {
-    std::stringstream table_types_bind;
-    table_types_bind << "{";
-    int table_types_bind_len = 0;
-
-    if (table_types.empty()) {
-      for (const auto& item : kPgTableTypes) {
-        if (table_types_bind_len > 0) {
-          table_types_bind << ", ";
-        }
-
-        table_types_bind << "\"" << item.second << "\"";
-        table_types_bind_len++;
-      }
-    } else {
-      for (auto type : table_types) {
-        const auto maybe_item = kPgTableTypes.find(std::string(type));
-        if (maybe_item == kPgTableTypes.end()) {
-          continue;
-        }
-
-        if (table_types_bind_len > 0) {
-          table_types_bind << ", ";
-        }
-
-        table_types_bind << "\"" << maybe_item->second << "\"";
-        table_types_bind_len++;
-      }
-    }
-
-    table_types_bind << "}";
-    return table_types_bind.str();
-  }
+  struct RelationKind {
+    std::string_view kind, legacy, old_display, label, system, temporary;
+  };
+  static constexpr RelationKind kRelationKinds[] = {
+      {"r", "table", "table", "TABLE", "SYSTEM TABLE", "TEMPORARY TABLE"},
+      {"v", "view", "view", "VIEW", "SYSTEM VIEW", "TEMPORARY VIEW"},
+      {"p", "partitioned_table", "partitioned table", "PARTITIONED TABLE",
+       "PARTITIONED TABLE", "TEMPORARY TABLE"},
+      {"f", "foreign_table", "foreign table", "FOREIGN TABLE", "FOREIGN TABLE",
+       "FOREIGN TABLE"},
+      {"m", "materialized_view", "materialized view", "MATERIALIZED VIEW",
+       "MATERIALIZED VIEW", "MATERIALIZED VIEW"},
+      {"t", "toast_table", "TOAST table", "SYSTEM TOAST TABLE", "SYSTEM TOAST TABLE",
+       "SYSTEM TOAST TABLE"},
+  };
+  std::unordered_map<std::string_view, std::string_view> selected_types_;
 };
 
 // A notice processor that does nothing with notices. In the future we can log
@@ -1126,13 +1128,7 @@ AdbcStatusCode PostgresConnection::GetTableSchema(const char* catalog,
 AdbcStatusCode PostgresConnection::GetTableTypes(struct AdbcConnection* connection,
                                                  struct ArrowArrayStream* out,
                                                  struct AdbcError* error) {
-  std::vector<std::string> table_types;
-  table_types.reserve(kPgTableTypes.size());
-  for (auto const& table_type : kPgTableTypes) {
-    table_types.push_back(table_type.first);
-  }
-
-  RAISE_STATUS(error, adbc::driver::MakeTableTypesStream(table_types, out));
+  RAISE_STATUS(error, adbc::driver::MakeTableTypesStream(kPgTableTypes, out));
   return ADBC_STATUS_OK;
 }
 

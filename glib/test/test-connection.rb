@@ -120,26 +120,21 @@ class ConnectionTest < Test::Unit::TestCase
 
     def test_db_schemas_all
       get_objects(:db_schemas) do |table|
-        assert_equal([
-                       ["postgres", []],
-                       [
-                         @test_db_name,
-                         [
-                           {
-                             "db_schema_name" => "public",
-                             "db_schema_tables" => nil,
-                           },
-                         ],
-                       ],
-                       ["template1", []],
-                       ["template0", []],
-                     ],
-                     table.raw_records)
+        catalogs = table.raw_records.to_h
+        schemas = catalogs.fetch(@test_db_name)
+        names = schemas.map { |schema| schema.fetch("db_schema_name") }
+        %w[public pg_catalog information_schema pg_toast].each do |name|
+          assert_include(names, name)
+        end
+        schemas.each { |schema| assert_nil(schema.fetch("db_schema_tables")) }
+        %w[postgres template1 template0].each do |catalog|
+          assert_equal([], catalogs.fetch(catalog))
+        end
       end
     end
 
     def test_db_schemas_match
-      get_objects(:db_schemas, nil, nil) do |table|
+      get_objects(:db_schemas, nil, "public") do |table|
         assert_equal([
                        ["postgres", []],
                        [
@@ -171,7 +166,7 @@ class ConnectionTest < Test::Unit::TestCase
     end
 
     def test_tables_all
-      get_objects(:tables) do |table|
+      get_objects(:tables, nil, "public") do |table|
         assert_equal([
                        ["postgres", []],
                        [
@@ -184,7 +179,7 @@ class ConnectionTest < Test::Unit::TestCase
                                  "table_columns" => nil,
                                  "table_constraints" => nil,
                                  "table_name" => "data",
-                                 "table_type" => "table",
+                                 "table_type" => "TABLE",
                                },
                              ],
                            },
@@ -198,7 +193,7 @@ class ConnectionTest < Test::Unit::TestCase
     end
 
     def test_tables_match
-      get_objects(:tables, nil, nil, "data") do |table|
+      get_objects(:tables, nil, "public", "data") do |table|
         assert_equal([
                        ["postgres", []],
                        [
@@ -211,7 +206,7 @@ class ConnectionTest < Test::Unit::TestCase
                                  "table_columns" => nil,
                                  "table_constraints" => nil,
                                  "table_name" => "data",
-                                 "table_type" => "table",
+                                 "table_type" => "TABLE",
                                },
                              ],
                            },
@@ -225,7 +220,7 @@ class ConnectionTest < Test::Unit::TestCase
     end
 
     def test_tables_not_match
-      get_objects(:tables, nil, nil, "nonexistent") do |table|
+      get_objects(:tables, nil, "public", "nonexistent") do |table|
         assert_equal([
                        ["postgres", []],
                        [
@@ -245,7 +240,7 @@ class ConnectionTest < Test::Unit::TestCase
     end
 
     def test_table_types_all
-      get_objects(:tables) do |table|
+      get_objects(:tables, nil, "public") do |table|
         assert_equal([
                        ["postgres", []],
                        [
@@ -258,7 +253,7 @@ class ConnectionTest < Test::Unit::TestCase
                                  "table_columns" => nil,
                                  "table_constraints" => nil,
                                  "table_name" => "data",
-                                 "table_type" => "table",
+                                 "table_type" => "TABLE",
                                },
                              ],
                            },
@@ -272,7 +267,7 @@ class ConnectionTest < Test::Unit::TestCase
     end
 
     def test_table_types_match
-      get_objects(:tables, nil, nil, nil, ["table", "view"]) do |table|
+      get_objects(:tables, nil, "public", nil, ["table", "view"]) do |table|
         assert_equal([
                        ["postgres", []],
                        [
@@ -285,7 +280,7 @@ class ConnectionTest < Test::Unit::TestCase
                                  "table_columns" => nil,
                                  "table_constraints" => nil,
                                  "table_name" => "data",
-                                 "table_type" => "table",
+                                 "table_type" => "TABLE",
                                },
                              ],
                            },
@@ -299,7 +294,7 @@ class ConnectionTest < Test::Unit::TestCase
     end
 
     def test_table_types_not_match
-      get_objects(:tables, nil, nil, nil, ["nonexistent"]) do |table|
+      get_objects(:tables, nil, "public", nil, ["nonexistent"]) do |table|
         assert_equal([
                        ["postgres", []],
                        [
@@ -319,7 +314,7 @@ class ConnectionTest < Test::Unit::TestCase
     end
 
     def test_column_all
-      get_objects(:all) do |table|
+      get_objects(:all, nil, "public") do |table|
         assert_equal([
                        ["postgres", []],
                        [
@@ -375,7 +370,7 @@ class ConnectionTest < Test::Unit::TestCase
                                  ],
                                  "table_constraints" => [],
                                  "table_name" => "data",
-                                 "table_type" => "table",
+                                 "table_type" => "TABLE",
                                }
                              ],
                            },
@@ -389,7 +384,7 @@ class ConnectionTest < Test::Unit::TestCase
     end
 
     def test_column_match
-      get_objects(:all, nil, nil, nil, nil, "number") do |table|
+      get_objects(:all, nil, "public", nil, nil, "number") do |table|
         assert_equal([
                        ["postgres", []],
                        [
@@ -424,7 +419,7 @@ class ConnectionTest < Test::Unit::TestCase
                                  ],
                                  "table_constraints" => [],
                                  "table_name" => "data",
-                                 "table_type" => "table",
+                                 "table_type" => "TABLE",
                                }
                              ],
                            },
@@ -438,7 +433,7 @@ class ConnectionTest < Test::Unit::TestCase
     end
 
     def test_column_not_match
-      get_objects(:all, nil, nil, nil, nil, "nonexistent") do |table|
+      get_objects(:all, nil, "public", nil, nil, "nonexistent") do |table|
         assert_equal([
                        ["postgres", []],
                        [
@@ -451,7 +446,7 @@ class ConnectionTest < Test::Unit::TestCase
                                  "table_columns" => [],
                                  "table_constraints" => [],
                                  "table_name" => "data",
-                                 "table_type" => "table",
+                                 "table_type" => "TABLE",
                                }
                              ],
                            },
@@ -492,16 +487,20 @@ class ConnectionTest < Test::Unit::TestCase
         Arrow::Field.new("table_type", :string, false),
       ]
       schema = Arrow::Schema.new(fields)
-      table_types = Arrow::StringArray.new([
-                                             "partitioned_table",
-                                             "foreign_table",
-                                             "toast_table",
-                                             "materialized_view",
-                                             "view",
-                                             "table",
-                                           ])
-      assert_equal(Arrow::Table.new(schema, [table_types]),
-                   table)
+      assert_equal(schema, table.schema)
+      assert_equal([
+                     "FOREIGN TABLE",
+                     "MATERIALIZED VIEW",
+                     "PARTITIONED TABLE",
+                     "SYSTEM TABLE",
+                     "SYSTEM TOAST TABLE",
+                     "SYSTEM VIEW",
+                     "TABLE",
+                     "TEMPORARY TABLE",
+                     "TEMPORARY VIEW",
+                     "VIEW",
+                   ],
+                   table.raw_records.flatten.sort)
     end
   end
 
