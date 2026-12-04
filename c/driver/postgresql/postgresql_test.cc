@@ -355,8 +355,13 @@ TEST_F(PostgresConnectionTest, GetInfoMetadata) {
 
   adbc_validation::StreamReader reader;
   std::vector<uint32_t> info = {
-      ADBC_INFO_DRIVER_NAME, ADBC_INFO_DRIVER_VERSION, ADBC_INFO_DRIVER_ADBC_VERSION,
-      ADBC_INFO_VENDOR_NAME, ADBC_INFO_VENDOR_VERSION,
+      ADBC_INFO_DRIVER_NAME,
+      ADBC_INFO_DRIVER_VERSION,
+      ADBC_INFO_DRIVER_ADBC_VERSION,
+      ADBC_INFO_VENDOR_NAME,
+      ADBC_INFO_VENDOR_VERSION,
+      529,
+      531,
   };
   ASSERT_THAT(AdbcConnectionGetInfo(&connection, info.data(), info.size(),
                                     &reader.stream.value, &error),
@@ -379,6 +384,13 @@ TEST_F(PostgresConnectionTest, GetInfoMetadata) {
       struct ArrowArrayView* str_child = reader.array_view->children[1]->children[0];
       struct ArrowArrayView* int_child = reader.array_view->children[1]->children[2];
       switch (code) {
+        case 529:    // SQL_SCHEMA_TERM
+        case 531: {  // SQL_CATALOG_TERM
+          ArrowStringView val = ArrowArrayViewGetStringUnsafe(str_child, offset);
+          EXPECT_EQ(code == 529 ? "schema" : "database",
+                    std::string(val.data, val.size_bytes));
+          break;
+        }
         case ADBC_INFO_DRIVER_NAME: {
           ArrowStringView val = ArrowArrayViewGetStringUnsafe(str_child, offset);
           EXPECT_EQ("ADBC PostgreSQL Driver", std::string(val.data, val.size_bytes));
