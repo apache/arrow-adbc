@@ -74,6 +74,7 @@ You can use ``apt`` on the following platforms:
 - Debian GNU/Linux 13 ("trixie")
 - Ubuntu 22.04 LTS ("jammy")
 - Ubuntu 24.04 LTS ("noble")
+- Ubuntu 26.04 LTS ("resolute")
 
 Prepare the Apache Arrow APT repository:
 
