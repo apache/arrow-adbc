@@ -526,6 +526,51 @@ class ConnectionTest < Test::Unit::TestCase
     end
   end
 
+  def test_ingest_target_db_schema
+    execute_sql(@connection, "CREATE SCHEMA other", need_result: false)
+    execute_sql(@connection,
+                "CREATE TABLE public.data (number bigint)",
+                need_result: false)
+
+    record_batch =
+      Arrow::RecordBatch.new(number: Arrow::Int64Array.new([10, 20, 30]))
+    statement = ADBC::Statement.new(@connection)
+    begin
+      statement.ingest_target_table = "data"
+      statement.ingest_target_db_schema = "other"
+      _, c_abi_array, c_abi_schema = record_batch.export
+      begin
+        statement.bind(c_abi_array, c_abi_schema)
+        execute_statement(statement, need_result: false)
+      ensure
+        begin
+          GLib.free(c_abi_array)
+        ensure
+          GLib.free(c_abi_schema)
+        end
+      end
+    ensure
+      statement.release
+    end
+
+    public_records = nil
+    execute_sql(@connection, "SELECT * FROM public.data") do |table,|
+      public_records = table.raw_records
+    end
+    other_records = nil
+    execute_sql(@connection, "SELECT * FROM other.data") do |table,|
+      other_records = table.raw_records
+    end
+    assert_equal([
+                   [],
+                   [[10], [20], [30]],
+                 ],
+                 [
+                   public_records,
+                   other_records,
+                 ])
+  end
+
   sub_test_case("#get_statistics") do
     def test_schema
       run_sql("CREATE TABLE public.data1 (number int)")

@@ -80,6 +80,10 @@ GADBC_AVAILABLE_IN_1_14
 gboolean gadbc_statement_set_ingest_target_catalog(GADBCStatement* statement,
                                                    const gchar* catalog, GError** error);
 GADBC_AVAILABLE_IN_1_14
+gboolean gadbc_statement_set_ingest_target_db_schema(GADBCStatement* statement,
+                                                     const gchar* db_schema,
+                                                     GError** error);
+GADBC_AVAILABLE_IN_1_14
 gboolean gadbc_statement_set_ingest_temporary(GADBCStatement* statement,
                                               gboolean temporary, GError** error);
 GADBC_AVAILABLE_IN_0_4
