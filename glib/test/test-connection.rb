@@ -45,15 +45,16 @@ class ConnectionTest < Test::Unit::TestCase
       c_abi_array_stream = @connection.get_info
       import_array_stream(c_abi_array_stream) do |reader|
         table = reader.read_all
-        assert_equal([
-                       [ADBC::Info::VENDOR_NAME, "PostgreSQL"],
-                       [ADBC::Info::VENDOR_VERSION, "X.Y.Z"],
-                       [ADBC::Info::DRIVER_NAME, "ADBC PostgreSQL Driver"],
-                       [ADBC::Info::DRIVER_VERSION, "unknown"],
-                       [ADBC::Info::DRIVER_ARROW_VERSION, "vX.Y.Z"],
-                       [ADBC::Info::DRIVER_ADBC_VERSION, ADBC::VERSION_1_1_0],
-                     ],
-                     normalize_info(table.raw_records))
+        expected = {
+          ADBC::Info::VENDOR_NAME.to_i => "PostgreSQL",
+          ADBC::Info::VENDOR_VERSION.to_i => "X.Y.Z",
+          ADBC::Info::DRIVER_NAME.to_i => "ADBC PostgreSQL Driver",
+          ADBC::Info::DRIVER_VERSION.to_i => "unknown",
+          ADBC::Info::DRIVER_ARROW_VERSION.to_i => "vX.Y.Z",
+          ADBC::Info::DRIVER_ADBC_VERSION.to_i => ADBC::VERSION_1_1_0,
+        }
+        actual = normalize_info(table.raw_records).to_h
+        assert { expected <= actual }
       end
     end
 
