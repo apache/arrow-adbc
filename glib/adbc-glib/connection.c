@@ -249,28 +249,36 @@ gchar* gadbc_connection_get_option(GADBCConnection* connection, const gchar* key
   if (!adbc_connection) {
     return NULL;
   }
-  size_t length = 256;
-  gchar* value = g_new0(gchar, length);
-  for (gint i = 0; i < 2; i++) {
-    size_t capacity = length;
-    struct AdbcError adbc_error = {};
-    AdbcStatusCode status_code =
-        AdbcConnectionGetOption(adbc_connection, key, value, &length, &adbc_error);
-    if (!gadbc_error_check(error, status_code, &adbc_error, context)) {
-      g_free(value);
-      return NULL;
-    }
-    if (length <= capacity) {
-      return value;
-    }
-    if (i == 0) {
-      value = g_realloc(value, length);
-    }
+  gchar buffer[256];
+  size_t length = sizeof(buffer);
+  struct AdbcError adbc_error = {};
+  AdbcStatusCode status_code =
+      AdbcConnectionGetOption(adbc_connection, key, buffer, &length, &adbc_error);
+  if (!gadbc_error_check(error, status_code, &adbc_error, context)) {
+    return NULL;
   }
-  g_free(value);
-  g_set_error(error, GADBC_ERROR, GADBC_ERROR_INVALID_STATE,
-              "%s option length changed while reading", context);
-  return NULL;
+  if (length <= sizeof(buffer)) {
+    gchar* value = g_new(gchar, length);
+    memcpy(value, buffer, length);
+    return value;
+  }
+
+  size_t capacity = length;
+  gchar* value = g_new0(gchar, capacity);
+  adbc_error = (struct AdbcError){};
+  status_code =
+      AdbcConnectionGetOption(adbc_connection, key, value, &length, &adbc_error);
+  if (!gadbc_error_check(error, status_code, &adbc_error, context)) {
+    g_free(value);
+    return NULL;
+  }
+  if (length > capacity) {
+    g_free(value);
+    g_set_error(error, GADBC_ERROR, GADBC_ERROR_INVALID_STATE,
+                "%s option length changed while reading", context);
+    return NULL;
+  }
+  return value;
 }
 
 /**
