@@ -265,7 +265,6 @@ gchar* gadbc_connection_get_option(GADBCConnection* connection, const gchar* key
 
   size_t capacity = length;
   gchar* value = g_new0(gchar, capacity);
-  adbc_error = (struct AdbcError){};
   status_code =
       AdbcConnectionGetOption(adbc_connection, key, value, &length, &adbc_error);
   if (!gadbc_error_check(error, status_code, &adbc_error, context)) {
