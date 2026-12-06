@@ -42,6 +42,37 @@ module ADBC
       require_relative "statement"
     end
 
+    # These calls wait on the driver (network, disk or query execution)
+    # and never call back into Ruby, so other threads can run meanwhile.
+    def prepare_function_info_lock_gvl(function_info, klass)
+      super
+      case klass.name
+      when "ADBC::Connection"
+        case function_info.name
+        when "commit",
+             "get_info",
+             "get_objects",
+             "get_statistic_names",
+             "get_statistics",
+             "get_table_schema",
+             "get_table_types",
+             "init",
+             "rollback"
+          function_info.lock_gvl_default = false
+        end
+      when "ADBC::Database"
+        case function_info.name
+        when "init"
+          function_info.lock_gvl_default = false
+        end
+      when "ADBC::Statement"
+        case function_info.name
+        when "execute", "prepare"
+          function_info.lock_gvl_default = false
+        end
+      end
+    end
+
     def load_function_info_singleton_method(info, klass, method_name)
       if klass.name == "ADBC::IsolationLevel" and method_name == "to_string"
         define_method(info, klass, "to_s")
