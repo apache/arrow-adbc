@@ -62,9 +62,9 @@ An object of class 'adbc_connection'
 ``` r
 db <- adbc_database_init(adbc_driver_void())
 adbc_connection_init(db)
-#> <adbc_connection at 0x63ad495e11b0> 
+#> <adbc_connection at 0x623dfd5e6300> 
 #> List of 1
-#>  $ database:<adbc_database at 0x63ad490adc70> 
+#>  $ database:<adbc_database at 0x623dfc88d310> 
 #> List of 1
 #>   ..$ driver:<adbc_driver_void> List of 4
 #>   .. ..$ load_flags      : int 15
