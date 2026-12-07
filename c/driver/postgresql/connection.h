@@ -18,6 +18,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -103,5 +104,6 @@ class PostgresConnection {
   bool autocommit_;
   bool use_copy_;
   std::vector<std::pair<std::string, std::string>> post_init_options_;
+  std::atomic<bool> get_objects_cancelled_{false};
 };
 }  // namespace adbcpq
