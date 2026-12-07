@@ -28,7 +28,8 @@ Install the appropriate driver package. You can use conda-forge_, ``apt`` or ``d
 
 conda-forge:
 
-- ``mamba install adbc-driver-manager``
+- ``mamba install libadbc-driver-manager``
+- ``pixi add libadbc-driver-manager``
 
 You can use ``apt`` on the following platforms:
 
