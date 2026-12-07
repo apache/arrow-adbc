@@ -495,8 +495,9 @@ URI must not itself start with <code class="docutils literal notranslate"><span 
 <li><p><code class="docutils literal notranslate"><span class="pre">sqlite://file:example.db</span></code></p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">sqlite://file::memory:?cache=shared</span></code></p></li>
 </ul>
-<p>If omitted, it will default to an in-memory database, but one that is
-shared across all connections.</p>
+<p>If omitted, it defaults to
+<code class="docutils literal notranslate"><span class="pre">file:adbc_driver_sqlite?mode=memory&amp;cache=shared</span></code>, an in-memory database
+shared across all connections from this driver.</p>
 <div class="sd-tab-set docutils">
 <input checked="checked" id="sd-tab-item-4" name="sd-tab-set-1" type="radio">
 <label aria-controls="sd-tab-item-4-content" class="sd-tab-label" data-sync-group="tab" data-sync-id="cpp" for="sd-tab-item-4">
@@ -683,6 +684,24 @@ rows are read to infer the Arrow type.</p>
 </dl>
 </section>
 </section>
+<section id="limitations">
+<h2>Limitations<a class="headerlink" href="#limitations" title="Link to this heading">¶</a></h2>
+<section id="sharing-state-with-other-sqlite-libraries">
+<h3>Sharing State with Other SQLite Libraries<a class="headerlink" href="#sharing-state-with-other-sqlite-libraries" title="Link to this heading">¶</a></h3>
+<p>In-memory databases and other in-process SQLite state are stored within each
+loaded SQLite library instance.  As a result, the ADBC SQLite driver can only
+share an in-memory database with another SQLite client library if both use the
+same SQLite library instance:</p>
+<ul class="simple">
+<li><p><strong>Python wheels (PyPI)</strong>: No state is shared with standard library
+<code class="docutils literal notranslate"><span class="pre">sqlite3</span></code>.</p></li>
+<li><p><strong>conda-forge</strong>: So long as both Python and the driver come from
+conda-forge, they can share an in-memory database by opening the same
+shared-cache URI.  With Python’s <code class="docutils literal notranslate"><span class="pre">sqlite3</span></code> module, pass <code class="docutils literal notranslate"><span class="pre">uri=True</span></code> to
+<code class="docutils literal notranslate"><span class="pre">sqlite3.connect()</span></code> and use SQLite’s <code class="docutils literal notranslate"><span class="pre">file:</span></code> URI syntax.</p></li>
+</ul>
+</section>
+</section>
 <section id="software-versions">
 <h2>Software Versions<a class="headerlink" href="#software-versions" title="Link to this heading">¶</a></h2>
 <p>For Python wheels, the shipped version of SQLite is 3.53.1.  For conda-forge
@@ -745,6 +764,10 @@ countries.
 </li>
 <li><a class="reference internal" href="#transactions">Transactions</a></li>
 <li><a class="reference internal" href="#type-inference-type-support">Type Inference/Type Support</a></li>
+</ul>
+</li>
+<li><a class="reference internal" href="#limitations">Limitations</a><ul>
+<li><a class="reference internal" href="#sharing-state-with-other-sqlite-libraries">Sharing State with Other SQLite Libraries</a></li>
 </ul>
 </li>
 <li><a class="reference internal" href="#software-versions">Software Versions</a></li>
