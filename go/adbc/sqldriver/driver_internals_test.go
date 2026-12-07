@@ -18,6 +18,8 @@
 package sqldriver
 
 import (
+	"context"
+	"database/sql"
 	"database/sql/driver"
 	"encoding/base64"
 	"fmt"
@@ -525,4 +527,288 @@ func TestRowsStringValuesAreOwnedCopies(t *testing.T) {
 	}
 	require.Equal(t, "UNKNOWN", got,
 		"rows.Next returned a zero-copy alias of the Arrow buffer instead of an owned copy")
+}
+
+type queryRecordingDriver struct {
+	newStmt func() *queryRecordingStmt
+}
+
+func (d *queryRecordingDriver) NewDatabase(map[string]string) (adbc.Database, error) {
+	return &queryRecordingDB{driver: d}, nil
+}
+
+type queryRecordingDB struct {
+	driver *queryRecordingDriver
+}
+
+func (db *queryRecordingDB) SetOptions(map[string]string) error { return nil }
+func (db *queryRecordingDB) Open(context.Context) (adbc.Connection, error) {
+	return &queryRecordingConn{driver: db.driver}, nil
+}
+func (db *queryRecordingDB) Close() error { return nil }
+
+type queryRecordingConn struct {
+	driver *queryRecordingDriver
+}
+
+func (c *queryRecordingConn) NewStatement() (adbc.Statement, error) {
+	return c.driver.newStmt(), nil
+}
+func (c *queryRecordingConn) GetInfo(context.Context, []adbc.InfoCode) (array.RecordReader, error) {
+	return nil, adbc.Error{Code: adbc.StatusNotImplemented}
+}
+func (c *queryRecordingConn) GetObjects(context.Context, adbc.ObjectDepth, *string, *string, *string, *string, []string) (array.RecordReader, error) {
+	return nil, adbc.Error{Code: adbc.StatusNotImplemented}
+}
+func (c *queryRecordingConn) GetTableSchema(context.Context, *string, *string, string) (*arrow.Schema, error) {
+	return nil, adbc.Error{Code: adbc.StatusNotImplemented}
+}
+func (c *queryRecordingConn) GetTableTypes(context.Context) (array.RecordReader, error) {
+	return nil, adbc.Error{Code: adbc.StatusNotImplemented}
+}
+func (c *queryRecordingConn) Commit(context.Context) error   { return nil }
+func (c *queryRecordingConn) Rollback(context.Context) error { return nil }
+func (c *queryRecordingConn) Close() error                   { return nil }
+func (c *queryRecordingConn) ReadPartition(context.Context, []byte) (array.RecordReader, error) {
+	return nil, adbc.Error{Code: adbc.StatusNotImplemented}
+}
+
+type queryRecordingStmt struct {
+	requirePrepareBeforeBind bool
+	prepareErr               error
+	execErr                  error
+
+	calls      []string
+	query      string
+	prepared   bool
+	boundCols  []string
+	closeCount int
+}
+
+func (s *queryRecordingStmt) Close() error {
+	s.calls = append(s.calls, "Close")
+	s.closeCount++
+	return nil
+}
+
+func (s *queryRecordingStmt) SetOption(string, string) error { return nil }
+
+func (s *queryRecordingStmt) SetSqlQuery(query string) error {
+	s.calls = append(s.calls, "SetSqlQuery")
+	s.query = query
+	return nil
+}
+
+func (s *queryRecordingStmt) Prepare(context.Context) error {
+	s.calls = append(s.calls, "Prepare")
+	if s.prepareErr != nil {
+		return s.prepareErr
+	}
+	s.prepared = true
+	return nil
+}
+
+func (s *queryRecordingStmt) Bind(_ context.Context, values arrow.RecordBatch) error {
+	s.calls = append(s.calls, "Bind")
+	if s.requirePrepareBeforeBind && !s.prepared {
+		return adbc.Error{
+			Code: adbc.StatusInvalidState,
+			Msg:  "must call Prepare before calling Bind",
+		}
+	}
+	s.boundCols = make([]string, values.NumCols())
+	for i := range values.NumCols() {
+		s.boundCols[i] = values.Column(int(i)).ValueStr(0)
+	}
+	return nil
+}
+
+func (s *queryRecordingStmt) ExecuteQuery(context.Context) (array.RecordReader, int64, error) {
+	s.calls = append(s.calls, "ExecuteQuery")
+	if s.execErr != nil {
+		return nil, -1, s.execErr
+	}
+	schema := arrow.NewSchema([]arrow.Field{{Name: "val", Type: arrow.PrimitiveTypes.Int64}}, nil)
+	bldr := array.NewInt64Builder(memory.DefaultAllocator)
+	defer bldr.Release()
+	bldr.Append(42)
+	arr := bldr.NewArray()
+	defer arr.Release()
+	rec := array.NewRecordBatch(schema, []arrow.Array{arr}, 1)
+	defer rec.Release()
+	rdr, err := array.NewRecordReader(schema, []arrow.RecordBatch{rec})
+	return rdr, 1, err
+}
+
+func (s *queryRecordingStmt) ExecuteUpdate(context.Context) (int64, error) {
+	return -1, adbc.Error{Code: adbc.StatusNotImplemented}
+}
+func (s *queryRecordingStmt) SetSubstraitPlan([]byte) error {
+	return adbc.Error{Code: adbc.StatusNotImplemented}
+}
+func (s *queryRecordingStmt) BindStream(context.Context, array.RecordReader) error {
+	return adbc.Error{Code: adbc.StatusNotImplemented}
+}
+func (s *queryRecordingStmt) GetParameterSchema() (*arrow.Schema, error) {
+	return nil, adbc.Error{Code: adbc.StatusNotImplemented}
+}
+func (s *queryRecordingStmt) ExecutePartitions(context.Context) (*arrow.Schema, adbc.Partitions, int64, error) {
+	return nil, adbc.Partitions{}, -1, adbc.Error{Code: adbc.StatusNotImplemented}
+}
+
+// TestConnQueryPrepareBehavior is a regression test for apache/arrow-adbc#3249.
+// Per the ADBC specification (adbc.Statement.Bind), parameter binding applies to
+// prepared statements (as enforced by drivers like Flight SQL). conn.QueryContext
+// must call Prepare before Bind when query parameters are passed, ignore
+// StatusNotImplemented from Prepare for drivers that support binding without
+// Prepare, skip Prepare when no parameters are passed, and close the statement
+// on any error.
+func TestConnQueryPrepareBehavior(t *testing.T) {
+	openTestDB := func(t *testing.T, newStmt func() *queryRecordingStmt) *sql.DB {
+		t.Helper()
+		connector, err := (Driver{Driver: &queryRecordingDriver{newStmt: newStmt}}).OpenConnector("k=v")
+		require.NoError(t, err)
+		db := sql.OpenDB(connector)
+		t.Cleanup(func() {
+			assert.NoError(t, db.Close())
+		})
+		return db
+	}
+
+	t.Run("parameterized query prepares before bind", func(t *testing.T) {
+		var st *queryRecordingStmt
+		db := openTestDB(t, func() *queryRecordingStmt {
+			st = &queryRecordingStmt{requirePrepareBeforeBind: true}
+			return st
+		})
+
+		var got int64
+		const query = "SELECT * FROM t WHERE a = $1 AND b = $2"
+		err := db.QueryRow(query, 1, "alpha").Scan(&got)
+		require.NoError(t, err)
+		assert.Equal(t, int64(42), got)
+		assert.Equal(t, query, st.query)
+		assert.Equal(t, []string{"SetSqlQuery", "Prepare", "Bind", "ExecuteQuery", "Close"}, st.calls)
+		assert.Equal(t, []string{"1", "alpha"}, st.boundCols)
+		assert.Equal(t, 1, st.closeCount)
+	})
+
+	t.Run("unparameterized query skips prepare", func(t *testing.T) {
+		var st *queryRecordingStmt
+		db := openTestDB(t, func() *queryRecordingStmt {
+			st = &queryRecordingStmt{requirePrepareBeforeBind: true}
+			return st
+		})
+
+		var got int64
+		err := db.QueryRow("SELECT 42").Scan(&got)
+		require.NoError(t, err)
+		assert.Equal(t, int64(42), got)
+		assert.Equal(t, "SELECT 42", st.query)
+		assert.Equal(t, []string{"SetSqlQuery", "ExecuteQuery", "Close"}, st.calls)
+		assert.Equal(t, 1, st.closeCount)
+	})
+
+	t.Run("prepare not implemented value error falls through to bind", func(t *testing.T) {
+		var st *queryRecordingStmt
+		db := openTestDB(t, func() *queryRecordingStmt {
+			st = &queryRecordingStmt{
+				prepareErr: adbc.Error{Code: adbc.StatusNotImplemented},
+			}
+			return st
+		})
+
+		var got int64
+		err := db.QueryRow("SELECT * FROM t WHERE a = ?", 7).Scan(&got)
+		require.NoError(t, err)
+		assert.Equal(t, int64(42), got)
+		assert.Equal(t, []string{"SetSqlQuery", "Prepare", "Bind", "ExecuteQuery", "Close"}, st.calls)
+		assert.Equal(t, []string{"7"}, st.boundCols)
+		assert.Equal(t, 1, st.closeCount)
+	})
+
+	t.Run("prepare not implemented pointer error falls through to bind", func(t *testing.T) {
+		var st *queryRecordingStmt
+		db := openTestDB(t, func() *queryRecordingStmt {
+			st = &queryRecordingStmt{
+				prepareErr: &adbc.Error{Code: adbc.StatusNotImplemented},
+			}
+			return st
+		})
+
+		var got int64
+		err := db.QueryRow("SELECT * FROM t WHERE a = ?", 7).Scan(&got)
+		require.NoError(t, err)
+		assert.Equal(t, int64(42), got)
+		assert.Equal(t, []string{"SetSqlQuery", "Prepare", "Bind", "ExecuteQuery", "Close"}, st.calls)
+		assert.Equal(t, []string{"7"}, st.boundCols)
+		assert.Equal(t, 1, st.closeCount)
+	})
+
+	t.Run("prepare error closes statement", func(t *testing.T) {
+		var st *queryRecordingStmt
+		db := openTestDB(t, func() *queryRecordingStmt {
+			st = &queryRecordingStmt{
+				prepareErr: adbc.Error{Code: adbc.StatusInvalidArgument, Msg: "syntax error"},
+			}
+			return st
+		})
+
+		rows, err := db.Query("SELECT * FROM bad WHERE a = $1", 1)
+		require.Error(t, err)
+		assert.Nil(t, rows)
+		assert.ErrorContains(t, err, "syntax error")
+		assert.Equal(t, []string{"SetSqlQuery", "Prepare", "Close"}, st.calls)
+		assert.Equal(t, 1, st.closeCount)
+	})
+
+	t.Run("prepare pointer error closes statement", func(t *testing.T) {
+		var st *queryRecordingStmt
+		db := openTestDB(t, func() *queryRecordingStmt {
+			st = &queryRecordingStmt{
+				prepareErr: &adbc.Error{Code: adbc.StatusInvalidArgument, Msg: "syntax error"},
+			}
+			return st
+		})
+
+		rows, err := db.Query("SELECT * FROM bad WHERE a = $1", 1)
+		require.Error(t, err)
+		assert.Nil(t, rows)
+		assert.ErrorContains(t, err, "syntax error")
+		assert.Equal(t, []string{"SetSqlQuery", "Prepare", "Close"}, st.calls)
+		assert.Equal(t, 1, st.closeCount)
+	})
+
+	t.Run("execute error closes statement", func(t *testing.T) {
+		var st *queryRecordingStmt
+		db := openTestDB(t, func() *queryRecordingStmt {
+			st = &queryRecordingStmt{
+				requirePrepareBeforeBind: true,
+				execErr:                  adbc.Error{Code: adbc.StatusInternal, Msg: "boom"},
+			}
+			return st
+		})
+
+		rows, err := db.Query("SELECT * FROM t WHERE a = $1", 1)
+		require.Error(t, err)
+		assert.Nil(t, rows)
+		assert.ErrorContains(t, err, "boom")
+		assert.Equal(t, []string{"SetSqlQuery", "Prepare", "Bind", "ExecuteQuery", "Close"}, st.calls)
+		assert.Equal(t, 1, st.closeCount)
+	})
+
+	// NamedValue.Ordinal is 1-based per database/sql/driver.NamedValue.
+	t.Run("deprecated conn.Query uses 1-based ordinals and prepares", func(t *testing.T) {
+		st := &queryRecordingStmt{requirePrepareBeforeBind: true}
+		c := &conn{Conn: &queryRecordingConn{driver: &queryRecordingDriver{
+			newStmt: func() *queryRecordingStmt { return st },
+		}}}
+
+		r, err := c.Query("SELECT * FROM t WHERE a = $1 AND b = $2", []driver.Value{int64(1), "beta"})
+		require.NoError(t, err)
+		require.NoError(t, r.Close())
+		assert.Equal(t, []string{"SetSqlQuery", "Prepare", "Bind", "ExecuteQuery", "Close"}, st.calls)
+		assert.Equal(t, []string{"1", "beta"}, st.boundCols)
+		assert.Equal(t, 1, st.closeCount)
+	})
 }

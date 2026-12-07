@@ -186,12 +186,21 @@ func (c *conn) Close() error {
 	return c.Conn.Close()
 }
 
+func isNotImplemented(err error) bool {
+	var adbcErr adbc.Error
+	if errors.As(err, &adbcErr) {
+		return adbcErr.Code == adbc.StatusNotImplemented
+	}
+	var adbcErrPtr *adbc.Error
+	return errors.As(err, &adbcErrPtr) && adbcErrPtr != nil && adbcErrPtr.Code == adbc.StatusNotImplemented
+}
+
 func (c *conn) Query(query string, values []driver.Value) (driver.Rows, error) {
 	namedValues := make([]driver.NamedValue, len(values))
 	for i, value := range values {
 		namedValues[i] = driver.NamedValue{
 			// nb: Name field is optional
-			Ordinal: i,
+			Ordinal: i + 1,
 			Value:   value,
 		}
 	}
@@ -208,7 +217,17 @@ func (c *conn) QueryContext(ctx context.Context, query string, args []driver.Nam
 		return nil, errors.Join(err, s.Close())
 	}
 
-	return (&stmt{stmt: s}).QueryContext(ctx, args)
+	if len(args) > 0 {
+		if err = s.Prepare(ctx); err != nil && !isNotImplemented(err) {
+			return nil, errors.Join(err, s.Close())
+		}
+	}
+
+	r, err := (&stmt{stmt: s}).QueryContext(ctx, args)
+	if err != nil {
+		return nil, errors.Join(err, s.Close())
+	}
+	return r, nil
 }
 
 // Begin exists to fulfill the Conn interface, but will return an error.
