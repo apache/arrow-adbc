@@ -1072,11 +1072,11 @@ pub(crate) fn parse_driver_uri(uri: &'_ str) -> Result<DriverLocator<'_>> {
         return Ok(DriverLocator::Uri(uri, ""));
     }
 
-    if &uri[idx..idx + 2] == ":/" {
+    if uri[idx..].starts_with(":/") {
         // scheme is also driver
         if driver == "profile" && uri.len() > idx + 2 {
             // Check if it's "://" (two slashes) or just ":/" (one slash)
-            if uri.len() > idx + 3 && &uri[idx + 2..idx + 3] == "/" {
+            if uri.len() > idx + 3 && uri[idx + 2..].starts_with('/') {
                 // It's "profile://..." - skip "://" (three characters)
                 return Ok(DriverLocator::Profile(&uri[idx + 3..]));
             }
