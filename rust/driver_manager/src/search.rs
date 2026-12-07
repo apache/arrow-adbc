@@ -1664,6 +1664,10 @@ mod tests {
                 Ok(DriverLocator::Uri("sqlite", "file::memory:?cache=shared")),
             ),
             (
+                "sqlite:データ.db",
+                Ok(DriverLocator::Uri("sqlite", "データ.db")),
+            ),
+            (
                 "postgresql://a:b@localhost:9999/nonexistent",
                 Ok(DriverLocator::Uri(
                     "postgresql",
@@ -1682,6 +1686,7 @@ mod tests {
                 "profile:///absolute/path/to/profile.toml",
                 Ok(DriverLocator::Profile("/absolute/path/to/profile.toml")),
             ),
+            ("profile:/é.toml", Ok(DriverLocator::Profile("é.toml"))),
             ("invalid_uri", Err(Status::InvalidArguments)),
         ];
 
