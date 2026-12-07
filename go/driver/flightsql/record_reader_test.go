@@ -489,6 +489,43 @@ func (suite *RecordReaderTests) TestNoSchema() {
 	suite.NoError(reader.Err())
 }
 
+func (suite *RecordReaderTests) TestNoSchemaMultipleEndpoints() {
+	location := "grpc://" + suite.server.Addr().String()
+	info := flight.FlightInfo{
+		Endpoint: []*flight.FlightEndpoint{
+			{
+				Ticket:   &flight.Ticket{Ticket: []byte{0}},
+				Location: []*flight.Location{{Uri: location}},
+			},
+			{
+				Ticket:   &flight.Ticket{Ticket: []byte{1}},
+				Location: []*flight.Location{{Uri: location}},
+			},
+			{
+				Ticket:   &flight.Ticket{Ticket: []byte{2}},
+				Location: []*flight.Location{{Uri: location}},
+			},
+		},
+	}
+
+	reader, err := newRecordReader(context.Background(), recordReaderConfig{
+		alloc:       suite.alloc,
+		cl:          suite.cl,
+		info:        &info,
+		clientCache: suite.clCache,
+		bufferSize:  3,
+	})
+	suite.NoError(err)
+	defer reader.Release()
+
+	epIndices := []int8{}
+	for reader.Next() {
+		epIndices = append(epIndices, reader.RecordBatch().Column(0).(*array.Int8).Value(0))
+	}
+	suite.NoError(reader.Err())
+	suite.Equal([]int8{0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2}, epIndices)
+}
+
 func (suite *RecordReaderTests) TestSchemaEndpointMismatch() {
 	location := "grpc://" + suite.server.Addr().String()
 	badSchema := arrow.NewSchema([]arrow.Field{
