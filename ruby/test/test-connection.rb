@@ -227,6 +227,11 @@ class ConnectionTest < Test::Unit::TestCase
     end
   end
 
+  def test_get_option
+    assert_equal("main",
+                 @connection.get_option("adbc.connection.catalog"))
+  end
+
   def test_get_objects
     assert_equal([
                    [
