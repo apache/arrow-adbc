@@ -502,8 +502,7 @@ impl TryFrom<&FFI_AdbcError> for Error {
             false => {
                 // SAFETY: we assume that C gives us a valid string.
                 let message = unsafe { CStr::from_ptr(value.message) };
-                let message = message.to_owned();
-                message.into_string()?
+                message.to_string_lossy().into_owned()
             }
         };
 
