@@ -982,14 +982,7 @@ class Cursor(_Closeable):
         This does not return ``self`` as there is no result set.
         """
         self._clear()
-        if operation != self._last_query:
-            self._last_query = operation
-            if isinstance(operation, bytes):
-                # Serialized Substrait plan
-                self._stmt.set_substrait_plan(operation)
-            else:
-                self._stmt.set_sql_query(operation)
-            self._stmt.prepare()
+        self._prepare_execute(operation)
 
         bind_by_name = None
         if _is_arrow_data(seq_of_parameters):
