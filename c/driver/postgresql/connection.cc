@@ -477,7 +477,7 @@ void SilentNoticeProcessor(void* /*arg*/, const char* /*message*/) {}
 }  // namespace
 
 AdbcStatusCode PostgresConnection::Cancel(struct AdbcError* error) {
-  get_objects_cancelled_.store(true);
+  cancelled_.store(true);
 #ifdef LIBPQ_HAS_ASYNC_CANCEL
   std::lock_guard<std::mutex> lock(cancel_mutex_);
   const int dispatched = PQcancelBlocking(cancel_);
@@ -613,8 +613,8 @@ AdbcStatusCode PostgresConnection::GetObjects(
     struct AdbcConnection* connection, int c_depth, const char* catalog,
     const char* db_schema, const char* table_name, const char** table_type,
     const char* column_name, struct ArrowArrayStream* out, struct AdbcError* error) {
-  get_objects_cancelled_.store(false);
-  PostgresGetObjectsHelper helper(conn_, get_objects_cancelled_);
+  cancelled_.store(false);
+  PostgresGetObjectsHelper helper(conn_, cancelled_);
 
   const auto catalog_filter =
       catalog ? std::make_optional(std::string_view(catalog)) : std::nullopt;
