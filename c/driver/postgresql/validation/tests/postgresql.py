@@ -257,6 +257,13 @@ class YugabyteDBQuirks(PostgreSQLQuirks):
     short_version = "15"
     features = PostgreSQLQuirks.features.with_values(current_catalog="yugabyte")
 
+    @property
+    def queries_paths(self) -> tuple[Path, ...]:
+        return (
+            *super().queries_paths,
+            Path(__file__).parent.parent / "queries-yugabytedb",
+        )
+
 
 class AlloyDBOmniQuirks(PostgreSQLQuirks):
     vendor_version = re.compile(r"17[0-9]{4}")
