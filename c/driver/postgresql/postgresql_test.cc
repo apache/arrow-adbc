@@ -384,7 +384,7 @@ TEST_F(PostgresConnectionTest, StartupRole) {
         &reader));
     auto name = ArrowArrayViewGetStringUnsafe(reader.array_view->children[0], 0);
     login.assign(name.data, name.size_bytes);
-    create_role = ArrowArrayViewGetIntUnsafe(reader.array_view->children[1], 0);
+    create_role = ArrowArrayViewGetIntUnsafe(reader.array_view->children[1], 0) != 0;
   }
   ASSERT_NE(login, role);
   if (create_role) {
