@@ -44,6 +44,7 @@
 #include "driver/common/utils.h"
 #include "driver/framework/objects.h"
 #include "driver/framework/utility.h"
+#include "driver/framework/xdbc.h"
 #include "error.h"
 #include "postgres_util.h"
 #include "result_helper.h"
@@ -61,6 +62,7 @@ static const uint32_t kSupportedInfoCodes[] = {
     ADBC_INFO_VENDOR_NAME,          ADBC_INFO_VENDOR_VERSION,
     ADBC_INFO_DRIVER_NAME,          ADBC_INFO_DRIVER_VERSION,
     ADBC_INFO_DRIVER_ARROW_VERSION, ADBC_INFO_DRIVER_ADBC_VERSION,
+    ADBC_INFO_SQL_SCHEMA_TERM,      ADBC_INFO_SQL_CATALOG_TERM,
 };
 
 static const std::vector<std::string> kPgTableTypes = {"TABLE",
@@ -567,6 +569,12 @@ AdbcStatusCode PostgresConnection::GetInfo(struct AdbcConnection* connection,
 
   for (size_t i = 0; i < info_codes_length; i++) {
     switch (info_codes[i]) {
+      case ADBC_INFO_SQL_SCHEMA_TERM:
+        infos.push_back({info_codes[i], "schema"});
+        break;
+      case ADBC_INFO_SQL_CATALOG_TERM:
+        infos.push_back({info_codes[i], "database"});
+        break;
       case ADBC_INFO_VENDOR_NAME:
         infos.push_back({info_codes[i], std::string(VendorName())});
         break;
