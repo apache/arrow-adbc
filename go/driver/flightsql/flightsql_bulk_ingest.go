@@ -121,6 +121,7 @@ func (s *statement) executeIngest(ctx context.Context) (nRows int64, err error) 
 			Code: adbc.StatusInvalidState,
 		}
 	}
+	defer s.clearBound()
 
 	catalogStr := ""
 	if s.catalog != nil {
@@ -168,6 +169,7 @@ func (s *statement) executeIngest(ctx context.Context) (nRows int64, err error) 
 			errorRecorded = true
 			return -1, err
 		}
+		defer rdr.Release()
 	}
 
 	ctx = metadata.NewOutgoingContext(ctx, s.hdrs)
