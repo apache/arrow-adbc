@@ -491,6 +491,13 @@ def test_executemany(sqlite) -> None:
 
 
 @pytest.mark.sqlite
+def test_executemany_substrait(sqlite) -> None:
+    with sqlite.cursor() as cur:
+        with pytest.raises(dbapi.NotSupportedError):
+            cur.executemany(b"Substrait plan", [(1, 2), (3, 4), (5, 6)])
+
+
+@pytest.mark.sqlite
 def test_fetch_record_batch(sqlite) -> None:
     dataset = [
         [1, 2],
