@@ -180,7 +180,7 @@ static const char* kConstraintsQueryAll =
 
 class PostgresGetObjectsHelper : public adbc::driver::GetObjectsHelper {
  public:
-  explicit PostgresGetObjectsHelper(PGconn* conn)
+  PostgresGetObjectsHelper(PGconn* conn, const std::atomic<bool>& cancelled)
       : current_database_(PQdb(conn)),
         all_catalogs_(conn, kCatalogQueryAll),
         some_catalogs_(conn, CatalogQuery()),
@@ -191,7 +191,8 @@ class PostgresGetObjectsHelper : public adbc::driver::GetObjectsHelper {
         all_columns_(conn, kColumnsQueryAll),
         some_columns_(conn, ColumnsQuery()),
         all_constraints_(conn, kConstraintsQueryAll),
-        some_constraints_(conn, ConstraintsQuery()) {}
+        some_constraints_(conn, ConstraintsQuery()),
+        cancelled_(cancelled) {}
 
   Status Load(adbc::driver::GetObjectsDepth depth,
               std::optional<std::string_view> catalog_filter,
@@ -204,10 +205,10 @@ class PostgresGetObjectsHelper : public adbc::driver::GetObjectsHelper {
 
   Status LoadCatalogs(std::optional<std::string_view> catalog_filter) override {
     if (catalog_filter.has_value()) {
-      UNWRAP_STATUS(some_catalogs_.Execute({std::string(*catalog_filter)}));
+      UNWRAP_STATUS(Execute(some_catalogs_, {std::string(*catalog_filter)}));
       next_catalog_ = some_catalogs_.Row(-1);
     } else {
-      UNWRAP_STATUS(all_catalogs_.Execute());
+      UNWRAP_STATUS(Execute(all_catalogs_));
       next_catalog_ = all_catalogs_.Row(-1);
     }
 
@@ -231,10 +232,10 @@ class PostgresGetObjectsHelper : public adbc::driver::GetObjectsHelper {
     }
 
     if (schema_filter.has_value()) {
-      UNWRAP_STATUS(some_schemas_.Execute({std::string(*schema_filter)}));
+      UNWRAP_STATUS(Execute(some_schemas_, {std::string(*schema_filter)}));
       next_schema_ = some_schemas_.Row(-1);
     } else {
-      UNWRAP_STATUS(all_schemas_.Execute());
+      UNWRAP_STATUS(Execute(all_schemas_));
       next_schema_ = all_schemas_.Row(-1);
     }
     return Status::Ok();
@@ -272,11 +273,11 @@ class PostgresGetObjectsHelper : public adbc::driver::GetObjectsHelper {
     table_types_bind += "}";
 
     if (table_filter.has_value()) {
-      UNWRAP_STATUS(some_tables_.Execute(
-          {std::string(schema), table_types_bind, std::string(*table_filter)}));
+      UNWRAP_STATUS(Execute(some_tables_, {std::string(schema), table_types_bind,
+                                           std::string(*table_filter)}));
       next_table_ = some_tables_.Row(-1);
     } else {
-      UNWRAP_STATUS(all_tables_.Execute({std::string(schema), table_types_bind}));
+      UNWRAP_STATUS(Execute(all_tables_, {std::string(schema), table_types_bind}));
       next_table_ = all_tables_.Row(-1);
     }
 
@@ -296,20 +297,20 @@ class PostgresGetObjectsHelper : public adbc::driver::GetObjectsHelper {
                      std::string_view table,
                      std::optional<std::string_view> column_filter) override {
     if (column_filter.has_value()) {
-      UNWRAP_STATUS(some_columns_.Execute(
-          {std::string(schema), std::string(table), std::string(*column_filter)}));
+      UNWRAP_STATUS(Execute(some_columns_, {std::string(schema), std::string(table),
+                                            std::string(*column_filter)}));
       next_column_ = some_columns_.Row(-1);
     } else {
-      UNWRAP_STATUS(all_columns_.Execute({std::string(schema), std::string(table)}));
+      UNWRAP_STATUS(Execute(all_columns_, {std::string(schema), std::string(table)}));
       next_column_ = all_columns_.Row(-1);
     }
 
     if (column_filter.has_value()) {
-      UNWRAP_STATUS(some_constraints_.Execute(
-          {std::string(schema), std::string(table), std::string(*column_filter)}))
+      UNWRAP_STATUS(Execute(some_constraints_, {std::string(schema), std::string(table),
+                                                std::string(*column_filter)}))
       next_constraint_ = some_constraints_.Row(-1);
     } else {
-      UNWRAP_STATUS(all_constraints_.Execute({std::string(schema), std::string(table)}));
+      UNWRAP_STATUS(Execute(all_constraints_, {std::string(schema), std::string(table)}));
       next_constraint_ = all_constraints_.Row(-1);
     }
 
@@ -380,7 +381,19 @@ class PostgresGetObjectsHelper : public adbc::driver::GetObjectsHelper {
     return out;
   }
 
+  Status CheckCancelled() const {
+    if (cancelled_.load()) {
+      return Status(ADBC_STATUS_CANCELLED, "[libpq] GetObjects cancelled");
+    }
+    return Status::Ok();
+  }
+
  private:
+  Status Execute(PqResultHelper& query, const std::vector<std::string>& params = {}) {
+    UNWRAP_STATUS(CheckCancelled());
+    return query.Execute(params);
+  }
+
   std::string current_database_;
 
   // Ready-to-Execute() queries
@@ -454,6 +467,7 @@ class PostgresGetObjectsHelper : public adbc::driver::GetObjectsHelper {
        "SYSTEM TOAST TABLE"},
   };
   std::unordered_map<std::string_view, std::string_view> selected_types_;
+  const std::atomic<bool>& cancelled_;
 };
 
 // A notice processor that does nothing with notices. In the future we can log
@@ -463,6 +477,7 @@ void SilentNoticeProcessor(void* /*arg*/, const char* /*message*/) {}
 }  // namespace
 
 AdbcStatusCode PostgresConnection::Cancel(struct AdbcError* error) {
+  cancelled_.store(true);
 #ifdef LIBPQ_HAS_ASYNC_CANCEL
   std::lock_guard<std::mutex> lock(cancel_mutex_);
   const int dispatched = PQcancelBlocking(cancel_);
@@ -598,7 +613,8 @@ AdbcStatusCode PostgresConnection::GetObjects(
     struct AdbcConnection* connection, int c_depth, const char* catalog,
     const char* db_schema, const char* table_name, const char** table_type,
     const char* column_name, struct ArrowArrayStream* out, struct AdbcError* error) {
-  PostgresGetObjectsHelper helper(conn_);
+  cancelled_.store(false);
+  PostgresGetObjectsHelper helper(conn_, cancelled_);
 
   const auto catalog_filter =
       catalog ? std::make_optional(std::string_view(catalog)) : std::nullopt;
@@ -637,12 +653,17 @@ AdbcStatusCode PostgresConnection::GetObjects(
           .ToAdbc(error);
   }
 
+  RAISE_STATUS(error, helper.CheckCancelled());
   RAISE_ADBC(EnsureTransaction(error));
 
-  auto status = BuildGetObjects(&helper, depth, catalog_filter, schema_filter,
-                                table_filter, column_filter, table_type_filter, out);
+  nanoarrow::UniqueArrayStream stream;
+  auto status =
+      BuildGetObjects(&helper, depth, catalog_filter, schema_filter, table_filter,
+                      column_filter, table_type_filter, stream.get());
   RAISE_STATUS(error, helper.Close());
   RAISE_STATUS(error, status);
+  RAISE_STATUS(error, helper.CheckCancelled());
+  ArrowArrayStreamMove(stream.get(), out);
 
   return ADBC_STATUS_OK;
 }

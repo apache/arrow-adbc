@@ -18,6 +18,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -103,5 +104,9 @@ class PostgresConnection {
   bool autocommit_;
   bool use_copy_;
   std::vector<std::pair<std::string, std::string>> post_init_options_;
+  // Signal cancellation so we can check it in between queries.
+  // Otherwise, a cancel that arrived in between queries would mean
+  // the operation would never be cancelled
+  std::atomic<bool> cancelled_{false};
 };
 }  // namespace adbcpq
