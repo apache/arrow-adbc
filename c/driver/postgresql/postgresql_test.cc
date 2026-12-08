@@ -349,6 +349,76 @@ class PostgresConnectionTest : public ::testing::Test,
   PostgresQuirks quirks_;
 };
 
+TEST_F(PostgresConnectionTest, StartupRole) {
+  // Check that we can pass the libpq option to assume a different role on connect
+  const std::string role = "adbc_test_startup_role";
+  ASSERT_THAT(AdbcConnectionNew(&connection, &error), IsOkStatus(&error));
+  ASSERT_THAT(AdbcConnectionInit(&connection, &database, &error), IsOkStatus(&error));
+
+  auto query = [&](AdbcConnection* conn, const std::string& sql,
+                   adbc_validation::StreamReader* reader) {
+    Handle<AdbcStatement> stmt;
+    ASSERT_THAT(AdbcStatementNew(conn, &stmt.value, &error), IsOkStatus(&error));
+    ASSERT_THAT(AdbcStatementSetSqlQuery(&stmt.value, sql.c_str(), &error),
+                IsOkStatus(&error));
+    ASSERT_THAT(
+        AdbcStatementExecuteQuery(&stmt.value, reader ? &reader->stream.value : nullptr,
+                                  nullptr, &error),
+        IsOkStatus(&error));
+    if (reader) {
+      ASSERT_NO_FATAL_FAILURE(reader->GetSchema());
+      ASSERT_NO_FATAL_FAILURE(reader->Next());
+      ASSERT_NE(reader->array->release, nullptr);
+      ASSERT_EQ(reader->array->length, 1);
+    }
+  };
+
+  std::string login;
+  bool create_role;
+  {
+    adbc_validation::StreamReader reader;
+    ASSERT_NO_FATAL_FAILURE(query(
+        &connection,
+        "SELECT session_user::text, NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '" +
+            role + "')",
+        &reader));
+    auto name = ArrowArrayViewGetStringUnsafe(reader.array_view->children[0], 0);
+    login.assign(name.data, name.size_bytes);
+    create_role = ArrowArrayViewGetIntUnsafe(reader.array_view->children[1], 0) != 0;
+  }
+  ASSERT_NE(login, role);
+  if (create_role) {
+    ASSERT_NO_FATAL_FAILURE(
+        query(&connection, "CREATE ROLE " + role + " NOLOGIN", nullptr));
+  }
+
+  auto check_role = [&]() {
+    std::string uri = std::getenv("ADBC_POSTGRESQL_TEST_URI");
+    uri += uri.find('?') == std::string::npos ? '?' : '&';
+    uri += "options=-c%20role%3D" + role;
+
+    Handle<AdbcDatabase> db;
+    Handle<AdbcConnection> conn;
+    ASSERT_THAT(AdbcDatabaseNew(&db.value, &error), IsOkStatus(&error));
+    ASSERT_THAT(AdbcDatabaseSetOption(&db.value, "uri", uri.c_str(), &error),
+                IsOkStatus(&error));
+    ASSERT_THAT(AdbcDatabaseInit(&db.value, &error), IsOkStatus(&error));
+    ASSERT_THAT(AdbcConnectionNew(&conn.value, &error), IsOkStatus(&error));
+    ASSERT_THAT(AdbcConnectionInit(&conn.value, &db.value, &error), IsOkStatus(&error));
+    adbc_validation::StreamReader reader;
+    ASSERT_NO_FATAL_FAILURE(
+        query(&conn.value, "SELECT current_user::text, session_user::text", &reader));
+    ASSERT_NO_FATAL_FAILURE(adbc_validation::CompareArray<std::string>(
+        reader.array_view->children[0], {role}));
+    ASSERT_NO_FATAL_FAILURE(adbc_validation::CompareArray<std::string>(
+        reader.array_view->children[1], {login}));
+  };
+  check_role();
+  if (create_role) {
+    query(&connection, "DROP ROLE " + role, nullptr);
+  }
+}
+
 TEST_F(PostgresConnectionTest, GetInfoMetadata) {
   ASSERT_THAT(AdbcConnectionNew(&connection, &error), IsOkStatus(&error));
   ASSERT_THAT(AdbcConnectionInit(&connection, &database, &error), IsOkStatus(&error));
