@@ -97,7 +97,7 @@
 
   <properties>
     <dep.arrow.version>19.0.0</dep.arrow.version>
-    <dep.org.checkerframework.version>4.4.0</dep.org.checkerframework.version>
+    <dep.org.checkerframework.version>4.5.0</dep.org.checkerframework.version>
     <!-- org.apache:apache overrides -->
     <minimalJavaBuildVersion>11</minimalJavaBuildVersion>
     <maven.compiler.release>11</maven.compiler.release>
@@ -171,7 +171,7 @@
       <dependency>
         <groupId>org.junit</groupId>
         <artifactId>junit-bom</artifactId>
-        <version>5.14.4</version>
+        <version>5.14.5</version>
         <type>pom</type>
         <scope>import</scope>
       </dependency>
