@@ -1285,9 +1285,9 @@ TEST_F(PostgresStatementTest, SqlIngestTransactionStatus) {
   ASSERT_THAT(quirks()->DropTable(&connection, "txntest", &error), IsOkStatus(&error));
 
   ASSERT_THAT(AdbcStatementNew(&connection, &statement, &error), IsOkStatus(&error));
-  ASSERT_THAT(
-      AdbcStatementSetSqlQuery(&statement, "CREATE TABLE txntest (ints BIGINT)", &error),
-      IsOkStatus(&error));
+  ASSERT_THAT(AdbcStatementSetSqlQuery(
+                  &statement, "CREATE TABLE IF NOT EXISTS txntest (ints BIGINT)", &error),
+              IsOkStatus(&error));
   ASSERT_THAT(AdbcStatementExecuteQuery(&statement, nullptr, nullptr, &error),
               IsOkStatus(&error));
 
