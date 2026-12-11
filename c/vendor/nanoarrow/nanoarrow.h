@@ -3618,6 +3618,15 @@ static inline ArrowErrorCode _ArrowArrayAppendEmptyInternal(struct ArrowArray* a
     return EINVAL;
   }
 
+  // Check that the size of each fixed-width buffer won't overflow
+  for (int i = 0; i < NANOARROW_MAX_FIXED_BUFFERS; i++) {
+    int64_t size_bytes = private_data->layout.element_size_bits[i] / 8;
+    if (size_bytes > 0 &&
+        n > (INT64_MAX - ArrowArrayBuffer(array, i)->size_bytes) / size_bytes) {
+      return EINVAL;
+    }
+  }
+
   // Some type-specific handling
   switch (private_data->storage_type) {
     case NANOARROW_TYPE_NA:
