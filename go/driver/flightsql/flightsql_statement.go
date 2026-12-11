@@ -66,6 +66,10 @@ type sqlOrSubstrait struct {
 	substraitVersion string
 }
 
+func (s *sqlOrSubstrait) hasQuery() bool {
+	return s.sqlQuery != "" || s.substraitPlan != nil
+}
+
 func (s *sqlOrSubstrait) setSqlQuery(query string) {
 	s.sqlQuery = query
 	s.substraitPlan = nil
@@ -180,11 +184,69 @@ type statement struct {
 	dbSchema    *string
 	temporary   bool
 
-	// Bound data for bulk ingest
+	// Bound data for bulk ingest or staged query parameters before Prepare
 	bound      arrow.RecordBatch
 	streamBind array.RecordReader
 	id         string
 	log        *slog.Logger
+}
+
+func (s *statement) hasBound() bool {
+	return s.bound != nil || s.streamBind != nil
+}
+
+func (s *statement) clearBound() {
+	if s.bound != nil {
+		s.bound.Release()
+		s.bound = nil
+	}
+	if s.streamBind != nil {
+		s.streamBind.Release()
+		s.streamBind = nil
+	}
+}
+
+func (s *statement) applyStagedBind(prep *flightsql.PreparedStatement) {
+	if s.bound != nil {
+		prep.SetParameters(s.bound)
+		s.bound.Release()
+		s.bound = nil
+	} else if s.streamBind != nil {
+		prep.SetRecordReader(s.streamBind)
+		s.streamBind.Release()
+		s.streamBind = nil
+	}
+}
+
+func (s *statement) prepareIfBound(ctx context.Context) (bool, error) {
+	if s.targetTable != "" || s.prepared != nil || !s.hasBound() {
+		return false, nil
+	}
+	if !s.query.hasQuery() {
+		return false, adbc.Error{
+			Msg:  "[Flight SQL Statement] must set IngestTargetTable before bulk ingestion",
+			Code: adbc.StatusInvalidState,
+		}
+	}
+	if err := s.Prepare(ctx); err != nil {
+		s.clearBound()
+		return false, err
+	}
+	return true, nil
+}
+
+func (s *statement) finishImplicitPrepare(implicitlyPrepared, closeOnSuccess bool, err *error) {
+	if !implicitlyPrepared || s.prepared == nil {
+		return
+	}
+	if !closeOnSuccess && *err == nil {
+		return
+	}
+	closeErr := s.closePreparedStatement()
+	s.prepared = nil
+	if *err == nil && closeErr != nil {
+		*err = closeErr
+	}
 }
 
 func (s *statement) closePreparedStatement() error {
@@ -232,14 +294,7 @@ func (s *statement) Close() (err error) {
 		}
 	}
 
-	if s.bound != nil {
-		s.bound.Release()
-		s.bound = nil
-	}
-	if s.streamBind != nil {
-		s.streamBind.Release()
-		s.streamBind = nil
-	}
+	s.clearBound()
 
 	s.clientCache = nil
 	s.cnxn = nil
@@ -393,6 +448,9 @@ func (s *statement) SetOption(key string, val string) error {
 			}
 			s.prepared = nil
 		}
+		if s.query.hasQuery() {
+			s.clearBound()
+		}
 		s.query.sqlQuery = ""
 		s.query.substraitPlan = nil
 		s.targetTable = val
@@ -494,6 +552,7 @@ func (s *statement) SetSqlQuery(query string) (err error) {
 	if err = s.clearIncrementalQuery(); err != nil {
 		return err
 	}
+	s.clearBound()
 	s.targetTable = ""
 	s.query.setSqlQuery(query)
 	return nil
@@ -532,19 +591,24 @@ func (s *statement) ExecuteQuery(ctx context.Context) (rdr array.RecordReader, n
 		return nil, -1, err
 	}
 
-	// Reject staged binds if no ingest target was provided
-	if s.targetTable == "" && s.prepared == nil && (s.bound != nil || s.streamBind != nil) {
-		return nil, -1, adbc.Error{
-			Msg:  "[Flight SQL Statement] must set IngestTargetTable before bulk ingestion",
-			Code: adbc.StatusInvalidState,
-		}
-	}
-
 	// Handle bulk ingest
 	if s.targetTable != "" {
 		nrec, err = s.executeIngest(ctx)
 		return nil, nrec, err
 	}
+
+	var implicitlyPrepared, isUpdateQuery bool
+	implicitlyPrepared, err = s.prepareIfBound(ctx)
+	if err != nil {
+		return nil, -1, err
+	}
+	defer func() {
+		s.finishImplicitPrepare(implicitlyPrepared, isUpdateQuery, &err)
+		if err != nil && rdr != nil {
+			rdr.Release()
+			rdr = nil
+		}
+	}()
 
 	startAttrs := append([]attribute.KeyValue{
 		attribute.Bool("prepared", s.prepared != nil),
@@ -558,6 +622,7 @@ func (s *statement) ExecuteQuery(ctx context.Context) (rdr array.RecordReader, n
 	opts := append([]grpc.CallOption{}, grpc.Header(&header), grpc.Trailer(&trailer), s.timeouts)
 	if s.prepared != nil {
 		if isUpdate, ok := s.prepared.IsUpdate(); ok && isUpdate {
+			isUpdateQuery = true
 			nrec, err = s.prepared.ExecuteUpdate(ctx, opts...)
 			if err != nil {
 				return nil, -1, adbcFromFlightStatusWithDetails(err, header, trailer, "ExecuteUpdate")
@@ -616,18 +681,19 @@ func (s *statement) ExecuteUpdate(ctx context.Context) (n int64, err error) {
 		return -1, err
 	}
 
-	// Reject staged binds if no ingest target was provided
-	if s.targetTable == "" && s.prepared == nil && (s.bound != nil || s.streamBind != nil) {
-		return -1, adbc.Error{
-			Msg:  "[Flight SQL Statement] must set IngestTargetTable before bulk ingestion",
-			Code: adbc.StatusInvalidState,
-		}
-	}
-
 	// Handle bulk ingest
 	if s.targetTable != "" {
 		return s.executeIngest(ctx)
 	}
+
+	var implicitlyPrepared bool
+	implicitlyPrepared, err = s.prepareIfBound(ctx)
+	if err != nil {
+		return -1, err
+	}
+	defer func() {
+		s.finishImplicitPrepare(implicitlyPrepared, true, &err)
+	}()
 
 	startAttrs := append([]attribute.KeyValue{
 		attribute.Bool("prepared", s.prepared != nil),
@@ -664,6 +730,10 @@ func (s *statement) ExecuteUpdate(ctx context.Context) (n int64, err error) {
 // Prepare turns this statement into a prepared statement to be executed
 // multiple times. This invalidates any prior result sets.
 func (s *statement) Prepare(ctx context.Context) (err error) {
+	if s.prepared != nil {
+		return nil
+	}
+
 	const (
 		operationName = "Prepare"
 		spanName      = "FlightSQL.Statement." + operationName
@@ -692,6 +762,7 @@ func (s *statement) Prepare(ctx context.Context) (err error) {
 		return adbcFromFlightStatusWithDetails(err, header, trailer, operationName)
 	}
 	s.prepared = prep
+	s.applyStagedBind(prep)
 	return nil
 }
 
@@ -715,6 +786,8 @@ func (s *statement) SetSubstraitPlan(plan []byte) error {
 		return err
 	}
 
+	s.clearBound()
+	s.targetTable = ""
 	s.query.setSubstraitPlan(plan)
 	return nil
 }
@@ -736,17 +809,11 @@ func (s *statement) Bind(_ context.Context, values arrow.RecordBatch) error {
 }
 
 func (s *statement) setBound(values arrow.RecordBatch) {
-	if s.streamBind != nil {
-		s.streamBind.Release()
-		s.streamBind = nil
+	if values != nil {
+		values.Retain()
 	}
-	if s.bound != nil {
-		s.bound.Release()
-	}
+	s.clearBound()
 	s.bound = values
-	if s.bound != nil {
-		s.bound.Retain()
-	}
 }
 
 // BindStream uses a record batch stream to bind parameters for this
@@ -760,22 +827,20 @@ func (s *statement) BindStream(_ context.Context, stream array.RecordReader) err
 		return nil
 	}
 
+	if stream == nil {
+		s.prepared.SetParameters(nil)
+		return nil
+	}
 	s.prepared.SetRecordReader(stream)
 	return nil
 }
 
 func (s *statement) setStreamBound(stream array.RecordReader) {
-	if s.bound != nil {
-		s.bound.Release()
-		s.bound = nil
+	if stream != nil {
+		stream.Retain()
 	}
-	if s.streamBind != nil {
-		s.streamBind.Release()
-	}
+	s.clearBound()
 	s.streamBind = stream
-	if s.streamBind != nil {
-		s.streamBind.Retain()
-	}
 }
 
 // GetParameterSchema returns an Arrow schema representation of
@@ -820,29 +885,37 @@ func (s *statement) GetParameterSchema() (*arrow.Schema, error) {
 //
 // If the driver does not support partitioned results, this will return
 // an error with a StatusNotImplemented code.
-func (s *statement) ExecutePartitions(ctx context.Context) (*arrow.Schema, adbc.Partitions, int64, error) {
+func (s *statement) ExecutePartitions(ctx context.Context) (sc *arrow.Schema, out adbc.Partitions, total int64, err error) {
+	if s.incrementalState != nil && s.incrementalState.complete {
+		schema := s.incrementalState.schema
+		totalRecords := s.incrementalState.previousInfo.TotalRecords
+		// Reset the statement for reuse
+		s.incrementalState = &incrementalState{}
+		atomicStoreFloat64(&s.progress, 0.0)
+		s.lastInfo.Store(nil)
+		return schema, adbc.Partitions{}, totalRecords, nil
+	}
+
+	if s.incrementalState == nil || s.incrementalState.retryDescriptor == nil {
+		var implicitlyPrepared bool
+		implicitlyPrepared, err = s.prepareIfBound(ctx)
+		if err != nil {
+			return nil, out, -1, err
+		}
+		defer func() {
+			s.finishImplicitPrepare(implicitlyPrepared, false, &err)
+		}()
+	}
+
 	ctx = metadata.NewOutgoingContext(ctx, s.hdrs)
 
 	var (
 		info *flight.FlightInfo
 		poll *flight.PollInfo
-		out  adbc.Partitions
-		sc   *arrow.Schema
-		err  error
 	)
 
 	var header, trailer metadata.MD
 	if s.incrementalState != nil {
-		if s.incrementalState.complete {
-			schema := s.incrementalState.schema
-			totalRecords := s.incrementalState.previousInfo.TotalRecords
-			// Reset the statement for reuse
-			s.incrementalState = &incrementalState{}
-			atomicStoreFloat64(&s.progress, 0.0)
-			s.lastInfo.Store(nil)
-			return schema, adbc.Partitions{}, totalRecords, nil
-		}
-
 		backoff := 100 * time.Millisecond
 		for {
 			// Keep polling until the query completes or we get new partitions
@@ -926,10 +999,10 @@ func (s *statement) ExecutePartitions(ctx context.Context) (*arrow.Schema, adbc.
 	for i, e := range info.Endpoint {
 		partition := proto.Clone(info).(*flight.FlightInfo)
 		partition.Endpoint = []*flight.FlightEndpoint{e}
-		data, err := proto.Marshal(partition)
-		if err != nil {
+		data, marshalErr := proto.Marshal(partition)
+		if marshalErr != nil {
 			return sc, out, -1, adbc.Error{
-				Msg:  fmt.Sprintf("[flightsql] could not marshal partition as FlightInfo: %v", err),
+				Msg:  fmt.Sprintf("[flightsql] could not marshal partition as FlightInfo: %v", marshalErr),
 				Code: adbc.StatusInternal,
 			}
 		}
