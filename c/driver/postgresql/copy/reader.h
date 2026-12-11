@@ -512,7 +512,8 @@ class PostgresCopyNumericValueReader : public PostgresCopyFieldReader {
     // might overflow or the declared precision still needs checking.
     if (!floating_ && count <= 4) {
       int shift = exponent + decimal_.scale;
-      if (4 * count + std::max(shift, 0) <= std::min(decimal_.precision, int32_t{18})) {
+      if (4 * count + (std::max)(shift, 0) <=
+          (std::min)(decimal_.precision, int32_t{18})) {
         int64_t coefficient = 0;
         for (int i = 0; i < count; ++i) {
           auto group = ReadUnsafe<uint16_t>(data);
