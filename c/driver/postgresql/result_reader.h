@@ -58,7 +58,8 @@ class PqResultArrayReader {
     bind_stream_->SetBind(stream);
   }
 
-  void SetVendorName(std::string_view vendor_name) {
+  void SetVendorName(std::string_view vendor_name, const NumberOptions& options) {
+    number_options_ = options;
     vendor_name_ = std::string(vendor_name);
   }
 
@@ -79,6 +80,7 @@ class PqResultArrayReader {
   nanoarrow::UniqueSchema schema_;
   bool autocommit_;
   std::string vendor_name_;
+  NumberOptions number_options_;
   struct AdbcError error_;
   struct ArrowError na_error_;
 
@@ -88,7 +90,10 @@ class PqResultArrayReader {
         bind_stream_(std::move(other->bind_stream_)),
         type_resolver_(std::move(other->type_resolver_)),
         field_readers_(std::move(other->field_readers_)),
-        schema_(std::move(other->schema_)) {
+        schema_(std::move(other->schema_)),
+        autocommit_(other->autocommit_),
+        vendor_name_(std::move(other->vendor_name_)),
+        number_options_(other->number_options_) {
     ArrowErrorInit(&na_error_);
     error_ = ADBC_ERROR_INIT;
   }

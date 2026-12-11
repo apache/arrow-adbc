@@ -331,6 +331,7 @@ AdbcStatusCode PostgresStatement::New(struct AdbcConnection* connection,
   connection_ =
       *reinterpret_cast<std::shared_ptr<PostgresConnection>*>(connection->private_data);
   type_resolver_ = connection_->type_resolver();
+  number_options_ = connection_->number_options();
   use_copy_ = connection_->use_copy();
   ClearResult();
   return ADBC_STATUS_OK;
@@ -579,7 +580,7 @@ AdbcStatusCode PostgresStatement::ExecuteBind(struct ArrowArrayStream* stream,
   PqResultArrayReader reader(connection_->conn(), type_resolver_, query_);
   reader.SetAutocommit(connection_->autocommit());
   reader.SetBind(&bind_);
-  reader.SetVendorName(connection_->VendorName());
+  reader.SetVendorName(connection_->VendorName(), number_options_);
   RAISE_STATUS(error, reader.ToArrayStream(rows_affected, stream));
   return ADBC_STATUS_OK;
 }
@@ -610,7 +611,7 @@ AdbcStatusCode PostgresStatement::ExecuteQuery(struct ArrowArrayStream* stream,
   // execute using the PqResultArrayReader.
   if (!stream || !use_copy()) {
     PqResultArrayReader reader(connection_->conn(), type_resolver_, query_);
-    reader.SetVendorName(connection_->VendorName());
+    reader.SetVendorName(connection_->VendorName(), number_options_);
     RAISE_STATUS(error, reader.ToArrayStream(rows_affected, stream));
     return ADBC_STATUS_OK;
   }
@@ -624,12 +625,13 @@ AdbcStatusCode PostgresStatement::ExecuteQuery(struct ArrowArrayStream* stream,
   // (i.e., executed on the first call to GetSchema() or GetNext()).
   PostgresType root_type;
   RAISE_STATUS(error, helper.ResolveOutputTypes(*type_resolver_, &root_type));
+  root_type.SetNumberOptions(number_options_);
 
   // If there will be no columns in the result, we can also avoid COPY
   if (root_type.n_children() == 0) {
     // Could/should move the helper into the reader instead of repreparing
     PqResultArrayReader reader(connection_->conn(), type_resolver_, query_);
-    reader.SetVendorName(connection_->VendorName());
+    reader.SetVendorName(connection_->VendorName(), number_options_);
     RAISE_STATUS(error, reader.ToArrayStream(rows_affected, stream));
     return ADBC_STATUS_OK;
   }
@@ -699,6 +701,7 @@ AdbcStatusCode PostgresStatement::ExecuteSchema(struct ArrowSchema* schema,
 
   PostgresType output_type;
   RAISE_STATUS(error, helper.ResolveOutputTypes(*type_resolver_, &output_type));
+  output_type.SetNumberOptions(number_options_);
 
   nanoarrow::UniqueSchema tmp;
   ArrowSchemaInit(tmp.get());
@@ -783,7 +786,9 @@ AdbcStatusCode PostgresStatement::ExecuteIngest(struct ArrowArrayStream* stream,
 AdbcStatusCode PostgresStatement::GetOption(const char* key, char* value, size_t* length,
                                             struct AdbcError* error) {
   std::string result;
-  if (std::strcmp(key, ADBC_INGEST_OPTION_TARGET_TABLE) == 0) {
+  if (auto found = number_options_.Find(key); found) {
+    result = *found;
+  } else if (std::strcmp(key, ADBC_INGEST_OPTION_TARGET_TABLE) == 0) {
     result = ingest_.target;
   } else if (std::strcmp(key, ADBC_INGEST_OPTION_TARGET_DB_SCHEMA) == 0) {
     result = ingest_.db_schema;
@@ -900,7 +905,12 @@ AdbcStatusCode PostgresStatement::SetSqlQuery(const char* query,
 
 AdbcStatusCode PostgresStatement::SetOption(const char* key, const char* value,
                                             struct AdbcError* error) {
-  if (std::strcmp(key, ADBC_INGEST_OPTION_TARGET_TABLE) == 0) {
+  if (auto status = number_options_.Set(key, value); status != ADBC_STATUS_NOT_FOUND) {
+    if (status != ADBC_STATUS_OK) {
+      InternalAdbcSetError(error, "Invalid value for %s", key);
+    }
+    return status;
+  } else if (std::strcmp(key, ADBC_INGEST_OPTION_TARGET_TABLE) == 0) {
     query_.clear();
     ingest_.target = value;
     prepared_ = false;

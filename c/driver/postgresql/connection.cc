@@ -679,7 +679,9 @@ AdbcStatusCode PostgresConnection::GetObjects(
 AdbcStatusCode PostgresConnection::GetOption(const char* option, char* value,
                                              size_t* length, struct AdbcError* error) {
   std::string output;
-  if (std::strcmp(option, ADBC_CONNECTION_OPTION_CURRENT_CATALOG) == 0) {
+  if (auto found = number_options_.Find(option); found) {
+    output = *found;
+  } else if (std::strcmp(option, ADBC_CONNECTION_OPTION_CURRENT_CATALOG) == 0) {
     output = PQdb(conn_);
   } else if (std::strcmp(option, ADBC_CONNECTION_OPTION_CURRENT_DB_SCHEMA) == 0) {
     PqResultHelper result_helper{conn_, "SELECT CURRENT_SCHEMA()"};
@@ -1244,7 +1246,12 @@ AdbcStatusCode PostgresConnection::Rollback(struct AdbcError* error) {
 
 AdbcStatusCode PostgresConnection::SetOption(const char* key, const char* value,
                                              struct AdbcError* error) {
-  if (std::strcmp(key, ADBC_CONNECTION_OPTION_AUTOCOMMIT) == 0) {
+  if (auto status = number_options_.Set(key, value); status != ADBC_STATUS_NOT_FOUND) {
+    if (status != ADBC_STATUS_OK) {
+      InternalAdbcSetError(error, "Invalid value for %s", key);
+    }
+    return status;
+  } else if (std::strcmp(key, ADBC_CONNECTION_OPTION_AUTOCOMMIT) == 0) {
     bool autocommit = true;
     if (std::strcmp(value, ADBC_OPTION_VALUE_ENABLED) == 0) {
       autocommit = true;

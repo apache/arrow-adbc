@@ -205,6 +205,7 @@ Status PqResultArrayReader::Initialize(int64_t* rows_affected) {
 
     child_type = child_type.WithFieldName(helper_.FieldName(i))
                      .WithTypeModifier(helper_.FieldTypeModifier(i));
+    child_type.SetNumberOptions(number_options_);
     UNWRAP_ERRNO(Internal, child_type.SetSchema(schema_->children[i], vendor_name_));
 
     std::unique_ptr<PostgresCopyFieldReader> child_reader;

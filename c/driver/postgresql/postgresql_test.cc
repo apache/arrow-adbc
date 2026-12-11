@@ -270,6 +270,50 @@ TEST_F(PostgresDatabaseTest, UseCopyOption) {
   ASSERT_THAT(AdbcStatementRelease(&statement.value, &error), IsOkStatus(&error));
 }
 
+TEST_F(PostgresDatabaseTest, NumberOptions) {
+  adbc_validation::Handle<struct AdbcDatabase> database;
+  adbc_validation::Handle<struct AdbcConnection> connection;
+  adbc_validation::Handle<struct AdbcStatement> statement;
+  ASSERT_THAT(AdbcDatabaseNew(&database.value, &error), IsOkStatus(&error));
+  ASSERT_THAT(quirks_.SetupDatabase(&database.value, &error), IsOkStatus(&error));
+  ASSERT_THAT(AdbcDatabaseInit(&database.value, &error), IsOkStatus(&error));
+  ASSERT_THAT(AdbcConnectionNew(&connection.value, &error), IsOkStatus(&error));
+  struct Option {
+    const char* key;
+    const char* initial;
+    const char* selected;
+  };
+  const Option options[] = {
+      {"adbc.postgresql.query.number_type", "string", "decimal"},
+      {"adbc.postgresql.query.number_unbounded_type", "string", "float64"},
+      {"adbc.postgresql.query.number_nan_behavior", "error", "null"},
+  };
+  for (auto option : options) {
+    SCOPED_TRACE(option.key);
+    EXPECT_EQ(adbc_validation::ConnectionGetOption(&connection.value, option.key, &error),
+              option.initial);
+    ASSERT_THAT(
+        AdbcConnectionSetOption(&connection.value, option.key, option.selected, &error),
+        IsOkStatus(&error));
+  }
+  ASSERT_THAT(AdbcConnectionInit(&connection.value, &database.value, &error),
+              IsOkStatus(&error));
+  ASSERT_THAT(AdbcStatementNew(&connection.value, &statement.value, &error),
+              IsOkStatus(&error));
+  for (auto option : options) {
+    SCOPED_TRACE(option.key);
+    EXPECT_THAT(AdbcStatementSetOption(&statement.value, option.key, "invalid", &error),
+                IsStatus(ADBC_STATUS_INVALID_ARGUMENT));
+    EXPECT_EQ(adbc_validation::StatementGetOption(&statement.value, option.key, &error),
+              option.selected);
+    ASSERT_THAT(
+        AdbcStatementSetOption(&statement.value, option.key, option.initial, &error),
+        IsOkStatus(&error));
+    EXPECT_EQ(adbc_validation::ConnectionGetOption(&connection.value, option.key, &error),
+              option.selected);
+  }
+}
+
 TEST_F(PostgresDatabaseTest, UseCopyOptionDefault) {
   const char* key = "adbc.postgresql.use_copy";
   std::optional<std::string> use_copy;
@@ -2213,6 +2257,91 @@ TEST_F(PostgresStatementTest, ExecuteSchemaParameterizedQuery) {
   ASSERT_STREQ("u", schema->children[0]->format);
 
   ASSERT_THAT(AdbcStatementRelease(&statement, &error), IsOkStatus(&error));
+}
+
+TEST_F(PostgresStatementTest, NumericParserBoundaries) {
+  ASSERT_THAT(AdbcStatementNew(&connection, &statement, &error), IsOkStatus(&error));
+  ASSERT_THAT(AdbcStatementSetOption(&statement, "adbc.postgresql.query.number_type",
+                                     "decimal", &error),
+              IsOkStatus(&error));
+  ASSERT_THAT(
+      AdbcStatementSetOption(&statement, "adbc.postgresql.query.number_unbounded_type",
+                             "float64", &error),
+      IsOkStatus(&error));
+  ASSERT_THAT(
+      AdbcStatementSetSqlQuery(
+          &statement,
+          "SELECT 9999999999999999::numeric(18,2), '-10000000000000001'::numeric(18,0),"
+          " '-1e-1000'::numeric, '5e-324'::numeric, 9007199254740993::numeric",
+          &error),
+      IsOkStatus(&error));
+  adbc_validation::StreamReader reader;
+  ASSERT_THAT(AdbcStatementExecuteQuery(&statement, &reader.stream.value,
+                                        &reader.rows_affected, &error),
+              IsOkStatus(&error));
+  ASSERT_NO_FATAL_FAILURE(reader.GetSchema());
+  ASSERT_NO_FATAL_FAILURE(reader.Next());
+  for (int i = 0; i < 2; ++i) {
+    ArrowDecimal dec;
+    ASSERT_STREQ(reader.schema->children[i]->format, i == 0 ? "d:18,2" : "d:18,0");
+    ArrowDecimalInit(&dec, 128, 18, i == 0 ? 2 : 0);
+    ArrowArrayViewGetDecimalUnsafe(reader.array_view->children[i], 0, &dec);
+    EXPECT_EQ(ArrowDecimalGetIntUnsafe(&dec),
+              i == 0 ? 999999999999999900LL : -10000000000000001LL);
+  }
+  double underflow = ArrowArrayViewGetDoubleUnsafe(reader.array_view->children[2], 0);
+  EXPECT_EQ(underflow, 0);
+  EXPECT_TRUE(std::signbit(underflow));
+  EXPECT_EQ(ArrowArrayViewGetDoubleUnsafe(reader.array_view->children[3], 0),
+            std::numeric_limits<double>::denorm_min());
+  EXPECT_EQ(ArrowArrayViewGetDoubleUnsafe(reader.array_view->children[4], 0),
+            9007199254740992.);
+}
+
+TEST_F(PostgresStatementTest, NumericOutputSchema) {
+  ASSERT_THAT(AdbcStatementNew(&connection, &statement, &error), IsOkStatus(&error));
+  ASSERT_THAT(AdbcStatementSetOption(&statement, "adbc.postgresql.query.number_type",
+                                     "decimal", &error),
+              IsOkStatus(&error));
+  ASSERT_THAT(
+      AdbcStatementSetOption(&statement, "adbc.postgresql.query.number_unbounded_type",
+                             "float64", &error),
+      IsOkStatus(&error));
+  for (auto use_copy : {"true", "false"}) {
+    ASSERT_THAT(
+        AdbcStatementSetOption(&statement, "adbc.postgresql.use_copy", use_copy, &error),
+        IsOkStatus(&error));
+    ASSERT_THAT(AdbcStatementSetSqlQuery(
+                    &statement,
+                    "SELECT 1200::numeric(38,-2), 0.00001::numeric(3,5),"
+                    " ARRAY[1.25]::numeric(39,2)[], 0::numeric(77,2), 1::numeric",
+                    &error),
+                IsOkStatus(&error));
+    nanoarrow::UniqueSchema described;
+    ASSERT_THAT(AdbcStatementExecuteSchema(&statement, described.get(), &error),
+                IsOkStatus(&error));
+    adbc_validation::StreamReader reader;
+    ASSERT_THAT(AdbcStatementExecuteQuery(&statement, &reader.stream.value,
+                                          &reader.rows_affected, &error),
+                IsOkStatus(&error));
+    ASSERT_NO_FATAL_FAILURE(reader.GetSchema());
+    for (auto schema : {described.get(), &reader.schema.value}) {
+      ASSERT_EQ(schema->n_children, 5);
+      EXPECT_STREQ(schema->children[0]->format, "d:38,-2");
+      EXPECT_STREQ(schema->children[1]->format, "d:3,5");
+      ASSERT_EQ(schema->children[2]->n_children, 1);
+      EXPECT_STREQ(schema->children[2]->children[0]->format, "d:39,2,256");
+      EXPECT_STREQ(schema->children[3]->format, "g");
+      EXPECT_STREQ(schema->children[4]->format, "g");
+    }
+    ASSERT_NO_FATAL_FAILURE(reader.Next());
+    for (int i = 0; i < 2; ++i) {
+      ArrowDecimal dec;
+      ArrowDecimalInit(&dec, 128, i == 0 ? 38 : 3, i == 0 ? -2 : 5);
+      ArrowArrayViewGetDecimalUnsafe(reader.array_view->children[i], 0, &dec);
+      EXPECT_EQ(ArrowDecimalGetIntUnsafe(&dec), i == 0 ? 12 : 1);
+    }
+  }
 }
 
 TEST_F(PostgresStatementTest, NumericTypeModifier) {
