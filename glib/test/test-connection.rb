@@ -550,6 +550,10 @@ class ConnectionTest < Test::Unit::TestCase
     end
   end
 
+  def test_current_catalog
+    assert_equal(@test_db_name, @connection.current_catalog)
+  end
+
   def test_ingest_target_db_schema
     execute_sql(@connection, "CREATE SCHEMA other", need_result: false)
     execute_sql(@connection,
