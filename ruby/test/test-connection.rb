@@ -225,6 +225,27 @@ class ConnectionTest < Test::Unit::TestCase
       assert_equal({vendor_name: "SQLite"},
                    @connection.info(["VENDOR_NAME"]))
     end
+
+    def test_unknown_request
+      # 529 is SQL_SCHEMA_TERM, which ADBC::Info doesn't have and the
+      # SQLite driver doesn't return.
+      assert_equal({vendor_name: "SQLite"},
+                   @connection.info([ADBC::Info::VENDOR_NAME, 529]))
+    end
+
+    def test_unknown_result
+      # Pretend the driver returned 529 (SQL_SCHEMA_TERM), which
+      # ADBC::Info doesn't have.
+      def @connection.get_info(codes)
+        super([ADBC::Info::VENDOR_NAME]) do |table|
+          info_name = Arrow::UInt32Array.new([529])
+          yield(Arrow::Table.new(table.schema,
+                                 [info_name, table[:info_value].data]))
+        end
+      end
+      assert_equal({529 => "SQLite"},
+                   @connection.info)
+    end
   end
 
   def test_get_option
