@@ -80,10 +80,7 @@ class AdbcRecordBatchReader(pyarrow.RecordBatchReader):
         return self
 
     def __next__(self):
-        try:
-            return self.read_next_batch()
-        except Exception as e:
-            self._helper.check_error(e)
+        return self.read_next_batch()
 
     def iter_batches_with_custom_metadata(self):
         try:
