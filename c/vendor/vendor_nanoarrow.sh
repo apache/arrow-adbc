@@ -21,7 +21,7 @@
 main() {
     local -r repo_url="https://github.com/apache/arrow-nanoarrow"
     # Check releases page: https://github.com/apache/arrow-nanoarrow/releases/
-    local -r commit_sha=9fad80292360d0f3978264c11ba865ccc94020d8
+    local -r commit_sha=cccc888f60cb834a820e37b8d2371c089c889f5b
 
     echo "Fetching $commit_sha from $repo_url"
     SCRATCH=$(mktemp -d)
