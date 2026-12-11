@@ -2845,6 +2845,27 @@ TEST_F(PostgresStatementTest, MultipleStatementsSingleQuery) {
   ASSERT_EQ(reader.array->length, 3);
 }
 
+TEST_F(PostgresStatementTest, CharPadding) {
+  ASSERT_THAT(AdbcStatementNew(&connection, &statement, &error), IsOkStatus(&error));
+  for (const char* use_copy : {ADBC_OPTION_VALUE_ENABLED, ADBC_OPTION_VALUE_DISABLED}) {
+    ASSERT_THAT(
+        AdbcStatementSetOption(&statement, "adbc.postgresql.use_copy", use_copy, &error),
+        IsOkStatus(&error));
+    ASSERT_THAT(AdbcStatementSetSqlQuery(&statement, "SELECT 'x'::char(4), 42", &error),
+                IsOkStatus(&error));
+    adbc_validation::StreamReader reader;
+    ASSERT_THAT(AdbcStatementExecuteQuery(&statement, &reader.stream.value,
+                                          &reader.rows_affected, &error),
+                IsOkStatus(&error));
+    ASSERT_NO_FATAL_FAILURE(reader.GetSchema());
+    ASSERT_NO_FATAL_FAILURE(reader.Next());
+    ASSERT_NO_FATAL_FAILURE(adbc_validation::CompareArray<std::string>(
+        reader.array_view->children[0], {"x"}));
+    ASSERT_NO_FATAL_FAILURE(
+        adbc_validation::CompareArray<int32_t>(reader.array_view->children[1], {42}));
+  }
+}
+
 TEST_F(PostgresStatementTest, SetUseCopyFalse) {
   ASSERT_THAT(AdbcStatementNew(&connection, &statement, &error), IsOkStatus(&error));
 
@@ -3190,10 +3211,12 @@ static std::initializer_list<TypeTestCase> kBoolTypeCases = {
 static std::initializer_list<TypeTestCase> kBinaryTypeCases = {
     {"BYTEA", "BYTEA", R"('\000\001\002\003\004\005\006\007'::bytea)"s,
      NANOARROW_TYPE_BINARY, std::string("\x00\x01\x02\x03\x04\x05\x06\x07", 8)},
-    {"TEXT", "TEXT", "'foobar'", NANOARROW_TYPE_STRING, "foobar"s},
-    {"CHAR6_1", "CHAR(6)", "'foo'", NANOARROW_TYPE_STRING, "foo   "s},
+    {"TEXT", "TEXT", "'foobar '", NANOARROW_TYPE_STRING, "foobar "s},
+    {"CHAR6_1", "CHAR(6)", "'foo'", NANOARROW_TYPE_STRING, "foo"s},
+    {"CHAR6_BLANK", "CHAR(6)", "' '", NANOARROW_TYPE_STRING, ""s},
+    {"CHAR6_WHITESPACE", "CHAR(6)", "' é\t'", NANOARROW_TYPE_STRING, " é\t"s},
     {"CHAR6_2", "CHAR(6)", "'foobar'", NANOARROW_TYPE_STRING, "foobar"s},
-    {"VARCHAR", "VARCHAR", "'foobar'", NANOARROW_TYPE_STRING, "foobar"s},
+    {"VARCHAR", "VARCHAR", "'foobar '", NANOARROW_TYPE_STRING, "foobar "s},
 };
 static std::initializer_list<TypeTestCase> kFloatTypeCases = {
     {"REAL", "REAL", "-1E0", NANOARROW_TYPE_FLOAT, -1.0},

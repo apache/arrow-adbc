@@ -474,6 +474,7 @@ class PostgresCopyNumericFieldReader : public PostgresCopyFieldReader {
 // Reader for Pg->Arrow conversions whose Arrow representation is simply the
 // bytes of the field representation. This can be used with binary and string
 // Arrow types and any Postgres type.
+template <bool kTrimPadding = false>
 class PostgresCopyBinaryFieldReader : public PostgresCopyFieldReader {
  public:
   ArrowErrorCode Read(ArrowBufferView* data, int32_t field_size_bytes, ArrowArray* array,
@@ -490,15 +491,22 @@ class PostgresCopyBinaryFieldReader : public PostgresCopyFieldReader {
       return EINVAL;
     }
 
+    int32_t value_size = field_size_bytes;
+    if constexpr (kTrimPadding) {
+      while (value_size > 0 && data->data.as_uint8[value_size - 1] == ' ') {
+        --value_size;
+      }
+    }
+
     int32_t* offsets = reinterpret_cast<int32_t*>(offsets_->data);
     int32_t next_offset = 0;
-    if (!psnip_safe_int32_add(&next_offset, offsets[array->length], field_size_bytes))
+    if (!psnip_safe_int32_add(&next_offset, offsets[array->length], value_size))
         [[unlikely]] {
       return EOVERFLOW;
     }
     NANOARROW_RETURN_NOT_OK(ArrowBufferAppendInt32(offsets_, next_offset));
 
-    NANOARROW_RETURN_NOT_OK(ArrowBufferAppend(data_, data->data.data, field_size_bytes));
+    NANOARROW_RETURN_NOT_OK(ArrowBufferAppend(data_, data->data.data, value_size));
     data->data.as_uint8 += field_size_bytes;
     data->size_bytes -= field_size_bytes;
 
@@ -928,14 +936,16 @@ static inline ArrowErrorCode MakeCopyFieldReader(
 
     case NANOARROW_TYPE_STRING:
       switch (pg_type.type_id()) {
+        case PostgresTypeId::kBpchar:
+          *out = std::make_unique<PostgresCopyBinaryFieldReader<true>>();
+          return NANOARROW_OK;
         case PostgresTypeId::kChar:
         case PostgresTypeId::kVarchar:
         case PostgresTypeId::kText:
-        case PostgresTypeId::kBpchar:
         case PostgresTypeId::kName:
         case PostgresTypeId::kEnum:
         case PostgresTypeId::kJson:
-          *out = std::make_unique<PostgresCopyBinaryFieldReader>();
+          *out = std::make_unique<PostgresCopyBinaryFieldReader<>>();
           return NANOARROW_OK;
         case PostgresTypeId::kNumeric:
           *out = std::make_unique<PostgresCopyNumericFieldReader>();
@@ -950,7 +960,7 @@ static inline ArrowErrorCode MakeCopyFieldReader(
     case NANOARROW_TYPE_BINARY:
       // No need to check pg_type here: we can return the bytes of any
       // Postgres type as binary.
-      *out = std::make_unique<PostgresCopyBinaryFieldReader>();
+      *out = std::make_unique<PostgresCopyBinaryFieldReader<>>();
       return NANOARROW_OK;
 
     case NANOARROW_TYPE_FIXED_SIZE_BINARY:
