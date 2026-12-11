@@ -20,13 +20,13 @@ module github.com/apache/arrow-adbc/go/adbc
 go 1.26.0
 
 // Require the latest Go 1.26 to build to pick up CVE fixes in Go itself.
-toolchain go1.26.11
+toolchain go1.26.12
 
 require (
 	github.com/apache/arrow-go/v18 v18.9.0
 	github.com/stretchr/testify v1.12.1
-	go.opentelemetry.io/otel v1.47.0
-	go.opentelemetry.io/otel/trace v1.47.0
+	go.opentelemetry.io/otel v1.48.0
+	go.opentelemetry.io/otel/trace v1.48.0
 	golang.org/x/tools v0.53.0
 	google.golang.org/protobuf v1.36.12
 )

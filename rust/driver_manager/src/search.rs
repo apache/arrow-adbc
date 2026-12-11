@@ -1072,11 +1072,11 @@ pub(crate) fn parse_driver_uri(uri: &'_ str) -> Result<DriverLocator<'_>> {
         return Ok(DriverLocator::Uri(uri, ""));
     }
 
-    if &uri[idx..idx + 2] == ":/" {
+    if uri[idx..].starts_with(":/") {
         // scheme is also driver
         if driver == "profile" && uri.len() > idx + 2 {
             // Check if it's "://" (two slashes) or just ":/" (one slash)
-            if uri.len() > idx + 3 && &uri[idx + 2..idx + 3] == "/" {
+            if uri.len() > idx + 3 && uri[idx + 2..].starts_with('/') {
                 // It's "profile://..." - skip "://" (three characters)
                 return Ok(DriverLocator::Profile(&uri[idx + 3..]));
             }
@@ -1664,6 +1664,10 @@ mod tests {
                 Ok(DriverLocator::Uri("sqlite", "file::memory:?cache=shared")),
             ),
             (
+                "sqlite:データ.db",
+                Ok(DriverLocator::Uri("sqlite", "データ.db")),
+            ),
+            (
                 "postgresql://a:b@localhost:9999/nonexistent",
                 Ok(DriverLocator::Uri(
                     "postgresql",
@@ -1682,6 +1686,7 @@ mod tests {
                 "profile:///absolute/path/to/profile.toml",
                 Ok(DriverLocator::Profile("/absolute/path/to/profile.toml")),
             ),
+            ("profile:/é.toml", Ok(DriverLocator::Profile("é.toml"))),
             ("invalid_uri", Err(Status::InvalidArguments)),
         ];
 
