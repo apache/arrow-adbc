@@ -175,6 +175,7 @@ class PostgresStatement {
 
   // Options
   bool use_copy_;
+  NumberOptions number_options_;
   bool disable_decimal_fast_path_;
 
   struct {

@@ -46,7 +46,7 @@ wheels = [
 [[package]]
 name = "adbc-drivers-validation"
 version = "0.1"
-source = { git = "https://github.com/adbc-drivers/validation?rev=10dbd65b30066f7cff65622664db145fe0594102#10dbd65b30066f7cff65622664db145fe0594102" }
+source = { git = "https://github.com/adbc-drivers/validation?rev=aa396a762dfc729c395a46598d8a94036ca2df24#aa396a762dfc729c395a46598d8a94036ca2df24" }
 dependencies = [
     { name = "adbc-driver-manager" },
     { name = "bidict" },
@@ -282,7 +282,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
-    { name = "adbc-drivers-validation", git = "https://github.com/adbc-drivers/validation?rev=10dbd65b30066f7cff65622664db145fe0594102" },
+    { name = "adbc-drivers-validation", git = "https://github.com/adbc-drivers/validation?rev=aa396a762dfc729c395a46598d8a94036ca2df24" },
     { name = "hypothesis", specifier = ">=6.168.3" },
 ]
 

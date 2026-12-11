@@ -36,6 +36,9 @@ class ConnectionOptions(enum.Enum):
 
     #: Get the transaction status.
     TRANSACTION_STATUS = "adbc.postgresql.transaction_status"
+    NUMBER_TYPE = "adbc.postgresql.query.number_type"
+    NUMBER_UNBOUNDED_TYPE = "adbc.postgresql.query.number_unbounded_type"
+    NUMBER_NAN_BEHAVIOR = "adbc.postgresql.query.number_nan_behavior"
 
 
 class StatementOptions(enum.Enum):
@@ -52,6 +55,9 @@ class StatementOptions(enum.Enum):
     #: This is necessary for some queries since PostgreSQL does not support
     #: ``COPY`` with those queries, e.g. queries using ``SHOW``.
     USE_COPY = "adbc.postgresql.use_copy"
+    NUMBER_TYPE = "adbc.postgresql.query.number_type"
+    NUMBER_UNBOUNDED_TYPE = "adbc.postgresql.query.number_unbounded_type"
+    NUMBER_NAN_BEHAVIOR = "adbc.postgresql.query.number_nan_behavior"
 
 
 def connect(

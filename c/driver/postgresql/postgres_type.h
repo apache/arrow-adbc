@@ -21,10 +21,12 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
+#include <arrow-adbc/adbc.h>
 #include <nanoarrow/nanoarrow.hpp>
 
 namespace adbcpq {
@@ -133,6 +135,43 @@ static inline const char* PostgresTypname(PostgresTypeId type_id);
 // PostgresTypeId::DOMAIN_, PostgresTypeId::RECORD, and PostgresTypeId::RANGE.
 static inline std::vector<PostgresTypeId> PostgresTypeIdAll(bool nested = true);
 
+struct NumberOptions {
+  std::string_view number_type = "string";
+  std::string_view number_unbounded_type = "string";
+  std::string_view number_nan_behavior = "error";
+
+  std::optional<std::string_view> Find(std::string_view key) const {
+    if (key == "adbc.postgresql.query.number_type") return number_type;
+    if (key == "adbc.postgresql.query.number_unbounded_type")
+      return number_unbounded_type;
+    if (key == "adbc.postgresql.query.number_nan_behavior") return number_nan_behavior;
+    return std::nullopt;
+  }
+
+  AdbcStatusCode Set(std::string_view key, const char* value) {
+    std::string_view input = value ? value : "";
+    if (key == "adbc.postgresql.query.number_nan_behavior") {
+      if (input != "error" && input != "null") return ADBC_STATUS_INVALID_ARGUMENT;
+      number_nan_behavior = input == "error" ? "error" : "null";
+    } else if (key == "adbc.postgresql.query.number_type") {
+      if (input == "decimal")
+        number_type = "decimal";
+      else if (input == "float64")
+        number_type = "float64";
+      else if (input == "string")
+        number_type = "string";
+      else
+        return ADBC_STATUS_INVALID_ARGUMENT;
+    } else if (key == "adbc.postgresql.query.number_unbounded_type") {
+      if (input != "float64" && input != "string") return ADBC_STATUS_INVALID_ARGUMENT;
+      number_unbounded_type = input == "float64" ? "float64" : "string";
+    } else {
+      return ADBC_STATUS_NOT_FOUND;
+    }
+    return ADBC_STATUS_OK;
+  }
+};
+
 class PostgresTypeResolver;
 
 // An abstraction of a (potentially nested and/or parameterized) Postgres
@@ -143,6 +182,16 @@ class PostgresType {
   explicit PostgresType(PostgresTypeId type_id) : oid_(0), type_id_(type_id) {}
 
   PostgresType() : PostgresType(PostgresTypeId::kUninitialized) {}
+
+  void SetNumberOptions(const NumberOptions& options) {
+    number_options_ = options;
+    for (auto& child : children_) {
+      if (type_id_ == PostgresTypeId::kArray && typmod_) child.typmod_ = typmod_;
+      child.SetNumberOptions(options);
+    }
+  }
+
+  bool NanAsNull() const { return number_options_.number_nan_behavior == "null"; }
 
   static PostgresType Unnamed(uint32_t oid) {
     return PostgresType(PostgresTypeId::kUnnamedArrowOpaque)
@@ -250,11 +299,30 @@ class PostgresType {
         break;
 
       // ---- Numeric/Decimal-------------------
-      case PostgresTypeId::kNumeric:
+      case PostgresTypeId::kNumeric: {
+        int modifier = typmod_.value_or(-1);
+        int precision = modifier >= 4 ? (modifier - 4) >> 16 : 0;
+        auto mode = precision ? number_options_.number_type
+                              : number_options_.number_unbounded_type;
+        if (mode == "decimal" && precision > 76)
+          mode = number_options_.number_unbounded_type;
+        if (mode == "decimal") {
+          int scale = ((((modifier - 4) & 2047) ^ 1024) - 1024);
+          NANOARROW_RETURN_NOT_OK(ArrowSchemaSetTypeDecimal(
+              schema,
+              precision <= 38 ? NANOARROW_TYPE_DECIMAL128 : NANOARROW_TYPE_DECIMAL256,
+              precision, scale));
+          break;
+        }
+        if (mode == "float64") {
+          NANOARROW_RETURN_NOT_OK(ArrowSchemaSetType(schema, NANOARROW_TYPE_DOUBLE));
+          break;
+        }
         NANOARROW_RETURN_NOT_OK(ArrowSchemaSetType(schema, NANOARROW_TYPE_STRING));
         NANOARROW_RETURN_NOT_OK(AddPostgresTypeMetadata(schema, vendor_name));
 
         break;
+      }
 
       // ---- Binary/string --------------------
       case PostgresTypeId::kChar:
@@ -381,6 +449,7 @@ class PostgresType {
   std::optional<int32_t> typmod_;
   std::string field_name_;
   std::vector<PostgresType> children_;
+  NumberOptions number_options_;
 
   static constexpr const char* kPostgresTypeKey = "ADBC:postgresql:typname";
   static constexpr const char* kTypeKey = "POSTGRESQL:type";

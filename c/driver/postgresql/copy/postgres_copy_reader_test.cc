@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -466,6 +467,82 @@ TEST(PostgresCopyUtilsTest, PostgresCopyReadNumeric16_10) {
   EXPECT_EQ(std::string(item.data, item.size_bytes), "-1.0123456789");
   item = ArrowArrayViewGetStringUnsafe(array_view->children[0], 5);
   EXPECT_EQ(std::string(item.data, item.size_bytes), "nan");
+}
+
+TEST(PostgresCopyUtilsTest, PostgresCopyReadNumericFloat64) {
+  ArrowBufferView data;
+  data.data.as_uint8 = kTestPgCopyNumeric;
+  data.size_bytes = sizeof(kTestPgCopyNumeric);
+  PostgresType input(PostgresTypeId::kRecord);
+  input.AppendChild("col", PostgresType(PostgresTypeId::kNumeric));
+  NumberOptions options;
+  options.number_unbounded_type = "float64";
+  input.SetNumberOptions(options);
+  PostgresCopyStreamTester tester;
+  ASSERT_EQ(tester.Init(input), NANOARROW_OK);
+  ASSERT_EQ(tester.ReadAll(&data), ENODATA);
+  ASSERT_EQ(data.size_bytes, 0);
+  nanoarrow::UniqueArray array;
+  ASSERT_EQ(tester.GetArray(array.get()), NANOARROW_OK);
+  auto* child = array->children[0];
+  ASSERT_EQ(child->length, 9);
+  const auto* values = static_cast<const double*>(child->buffers[1]);
+  EXPECT_EQ(values[0], 1000000);
+  EXPECT_EQ(values[1], 0.00001234);
+  EXPECT_EQ(values[2], 1);
+  EXPECT_EQ(values[3], -123.456);
+  EXPECT_EQ(values[4], 123.456);
+  EXPECT_TRUE(std::isnan(values[5]));
+  EXPECT_EQ(values[6], -std::numeric_limits<double>::infinity());
+  EXPECT_EQ(values[7], std::numeric_limits<double>::infinity());
+  EXPECT_FALSE(ArrowBitGet(static_cast<const uint8_t*>(child->buffers[0]), 8));
+}
+
+TEST(PostgresCopyUtilsTest, PostgresCopyReadNumericDecimal) {
+  for (int precision : {16, 76}) {
+    for (const std::string behavior : {"error", "null"}) {
+      ArrowBufferView data;
+      data.data.as_uint8 = kTestPgCopyNumeric16_10;
+      data.size_bytes = sizeof(kTestPgCopyNumeric16_10);
+      PostgresType input(PostgresTypeId::kRecord);
+      input.AppendChild("col", PostgresType(PostgresTypeId::kNumeric)
+                                   .WithTypeModifier(4 + (precision << 16) + 10));
+      NumberOptions options;
+      options.number_type = "decimal";
+      options.number_nan_behavior = behavior;
+      input.SetNumberOptions(options);
+      PostgresCopyStreamTester tester;
+      ASSERT_EQ(tester.Init(input), NANOARROW_OK);
+      ArrowError error{};
+      if (behavior == "error") {
+        ASSERT_EQ(tester.ReadAll(&data, &error), EINVAL);
+        EXPECT_NE(std::string(error.message).find("NaN"), std::string::npos);
+        continue;
+      }
+      ASSERT_EQ(tester.ReadAll(&data), ENODATA);
+      ASSERT_EQ(data.size_bytes, 0);
+      nanoarrow::UniqueArray array;
+      ASSERT_EQ(tester.GetArray(array.get()), NANOARROW_OK);
+      nanoarrow::UniqueSchema schema;
+      tester.GetSchema(schema.get());
+      nanoarrow::UniqueArrayView view;
+      ASSERT_EQ(ArrowArrayViewInitFromSchema(view.get(), schema.get(), nullptr), 0);
+      ASSERT_EQ(ArrowArrayViewSetArray(view.get(), array.get(), nullptr), 0);
+      auto* child = view->children[0];
+      ASSERT_EQ(child->length, 7);
+      ArrowDecimal decimal;
+      ArrowDecimalInit(&decimal, precision == 16 ? 128 : 256, precision, 10);
+      const int64_t coefficients[] = {0, 10123400000, 10123456789, -10123400000,
+                                      -10123456789};
+      for (int i = 0; i < 5; ++i) {
+        ASSERT_FALSE(ArrowArrayViewIsNull(child, i));
+        ArrowArrayViewGetDecimalUnsafe(child, i, &decimal);
+        EXPECT_EQ(ArrowDecimalGetIntUnsafe(&decimal), coefficients[i]);
+      }
+      EXPECT_TRUE(ArrowArrayViewIsNull(child, 5));
+      EXPECT_TRUE(ArrowArrayViewIsNull(child, 6));
+    }
+  }
 }
 
 TEST(PostgresCopyUtilsTest, PostgresCopyReadTimestamp) {

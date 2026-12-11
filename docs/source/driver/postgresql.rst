@@ -270,7 +270,7 @@ being read or written.
    * - JSONB
      - utf8 (extension<arrow.json>)
    * - NUMERIC
-     - utf8 [#numeric-utf8]_
+     - utf8 (default), decimal128, decimal256, or float64 [#numeric-utf8]_
    * - REAL
      - float32
    * - SMALLINT
@@ -289,9 +289,16 @@ being read or written.
 .. [#bulk-ingestion] This is the data type used when creating/appending to a
                      table from Arrow data via the bulk ingestion feature.
 
-.. [#numeric-utf8] NUMERIC types are read as the string representation of the
-                   value, because the PostgreSQL NUMERIC type cannot be
-                   losslessly converted to the Arrow decimal types.
+.. [#numeric-utf8] NUMERIC defaults to string output. Set
+                   ``adbc.postgresql.query.number_type`` to ``decimal`` or ``float64``
+                   for columns with declared precision and scale. Decimal output uses
+                   decimal128 through precision 38 and decimal256 through precision 76.
+                   Unconstrained NUMERIC and decimal requests above precision 76 use
+                   ``adbc.postgresql.query.number_unbounded_type`` (default ``string``,
+                   optionally ``float64``). Decimal reads fail on NaN unless
+                   ``adbc.postgresql.query.number_nan_behavior`` is set to ``null``.
+                   Statements inherit these options from the connection at creation
+                   and support individual overrides.
 
 .. [#timestamp] When binding a timestamp value, the time zone (if present) is
                 ignored.  The value will be converted to microseconds and
