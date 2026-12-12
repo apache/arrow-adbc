@@ -934,6 +934,24 @@ const struct AdbcError* AdbcErrorFromArrayStream(struct ArrowArrayStream* stream
 /// \since ADBC API revision 1.1.0
 #define ADBC_STATEMENT_OPTION_MAX_PROGRESS "adbc.statement.exec.max_progress"
 
+/// \brief The name of the canonical option for binding parameters by name.
+///
+/// When enabled, the fields of the Arrow data bound via AdbcStatementBind
+/// or AdbcStatementBindStream are matched to query parameters by name.
+/// When disabled, they are matched by ordinal position.  If the driver can
+/// determine that a parameter can only be bound by name or only by position
+/// (e.g., `$1` in PostgreSQL), it should bind it accordingly regardless of
+/// this option.
+///
+/// The default is ADBC_OPTION_VALUE_DISABLED.  Drivers should always accept
+/// this value.
+///
+/// The type is char*.
+///
+/// \see AdbcStatementSetOption
+/// \since ADBC API revision 1.2.0
+#define ADBC_STATEMENT_OPTION_BIND_BY_NAME "adbc.statement.bind_by_name"
+
 /// \brief The name of the canonical option for setting the isolation
 ///   level of a transaction.
 ///
