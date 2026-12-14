@@ -16,13 +16,12 @@ Source:
 
 Dunnington D, Apache Arrow (2026). *adbcsqlite: 'Arrow' Database
 Connectivity ('ADBC') 'SQLite' Driver*. R package version 0.25.0.9000,
-https://github.com/apache/arrow-adbc,
 <https://arrow.apache.org/adbc/current/r/adbcsqlite/>.
 
 @Manual{,\
   title = {adbcsqlite: 'Arrow' Database Connectivity ('ADBC') 'SQLite' Driver},\
   author = {Dewey Dunnington and {Apache Arrow}},\
   year = {2026},\
-  note = {R package version 0.25.0.9000, https://github.com/apache/arrow-adbc},\
+  note = {R package version 0.25.0.9000},\
   url = {https://arrow.apache.org/adbc/current/r/adbcsqlite/},\
 }
