@@ -2272,7 +2272,10 @@ TEST_F(PostgresStatementTest, NumericParserBoundaries) {
       AdbcStatementSetSqlQuery(
           &statement,
           "SELECT 9999999999999999::numeric(18,2), '-10000000000000001'::numeric(18,0),"
-          " '-1e-1000'::numeric, '5e-324'::numeric, 9007199254740993::numeric",
+          " '-1e-1000'::numeric, '5e-324'::numeric, 9007199254740993::numeric,"
+          " '-9999999999999999999999999999999999999.9'::numeric(38,1),"
+          " '-9999999999999999999999999999999999999.9'::numeric(39,1),"
+          " '900719925474.0992'::numeric, '900719925474.0993'::numeric",
           &error),
       IsOkStatus(&error));
   adbc_validation::StreamReader reader;
@@ -2296,6 +2299,21 @@ TEST_F(PostgresStatementTest, NumericParserBoundaries) {
             std::numeric_limits<double>::denorm_min());
   EXPECT_EQ(ArrowArrayViewGetDoubleUnsafe(reader.array_view->children[4], 0),
             9007199254740992.);
+  // Three padding zeros make the wire coefficient too large for 128 bits.
+  for (int i = 0; i < 2; ++i) {
+    ArrowDecimal dec;
+    ArrowDecimalInit(&dec, i == 0 ? 128 : 256, 38 + i, 1);
+    ArrowArrayViewGetDecimalUnsafe(reader.array_view->children[5 + i], 0, &dec);
+    nanoarrow::UniqueBuffer digits;
+    ASSERT_EQ(ArrowDecimalAppendDigitsToBuffer(&dec, digits.get()), NANOARROW_OK);
+    EXPECT_EQ(
+        std::string_view(reinterpret_cast<const char*>(digits->data), digits->size_bytes),
+        "-99999999999999999999999999999999999999");
+  }
+  EXPECT_EQ(ArrowArrayViewGetDoubleUnsafe(reader.array_view->children[7], 0),
+            900719925474.0992);
+  EXPECT_EQ(ArrowArrayViewGetDoubleUnsafe(reader.array_view->children[8], 0),
+            900719925474.0993);
 }
 
 TEST_F(PostgresStatementTest, NumericFloat64Overflow) {

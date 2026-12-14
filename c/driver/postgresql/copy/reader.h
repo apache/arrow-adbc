@@ -23,6 +23,7 @@
 #include <cinttypes>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <string>
@@ -301,7 +302,110 @@ static constexpr uint16_t kNumericNAN = 0xC000;
 static constexpr uint16_t kNumericPinf = 0xD000;
 static constexpr uint16_t kNumericNinf = 0xF000;
 
-// // Converts COPY resulting from the Postgres NUMERIC type into a string.
+struct NumericValue {
+  uint16_t count;
+  uint16_t sign;
+  int exponent;
+  int16_t weight;
+  uint16_t dscale;
+  const uint8_t* groups;
+
+  uint16_t Group(int index) const {
+    uint16_t group;
+    std::memcpy(&group, groups + 2 * index, sizeof(group));
+    return SwapNetworkToHost(group);
+  }
+
+  // The caller bounds the result by its decimal digit count. Remove up to
+  // three padding zeros before incorporating the last group to avoid overflow.
+  template <typename UInt>
+  ArrowErrorCode Coefficient(int shift, UInt* out) const {
+    UInt value = 0;
+    const int full = count - (shift < 0);
+    for (int i = 0; i < full; ++i) {
+      const auto group = Group(i);
+      if (group > 9999) {
+        return EINVAL;
+      }
+      value = value * 10000 + group;
+    }
+    if (shift < 0) {
+      constexpr int powers[] = {1, 10, 100, 1000};
+      const int divisor = powers[-shift];
+      const int last = Group(full);
+      if (last > 9999) {
+        return EINVAL;
+      }
+      if (last % divisor != 0) {
+        return ERANGE;
+      }
+      value = value * (10000 / divisor) + last / divisor;
+    } else {
+      for (int i = 0; i < shift; ++i) {
+        value *= 10;
+      }
+    }
+    *out = value;
+    return NANOARROW_OK;
+  }
+
+  bool IsSpecial() const {
+    return sign == kNumericNAN || sign == kNumericPinf || sign == kNumericNinf;
+  }
+
+  ArrowErrorCode Read(ArrowBufferView* data, int32_t size) {
+    if (size < 8 || size > data->size_bytes) {
+      return EINVAL;
+    }
+    count = ReadUnsafe<uint16_t>(data);
+    weight = ReadUnsafe<int16_t>(data);
+    sign = ReadUnsafe<uint16_t>(data);
+    dscale = ReadUnsafe<uint16_t>(data);
+    if (size != 8 + 2 * count) {
+      return EINVAL;
+    }
+    if (IsSpecial()) {
+      if (count != 0) {
+        return EINVAL;
+      }
+    } else if (sign != kNumericPos && sign != kNumericNeg) {
+      return EINVAL;
+    }
+    groups = data->data.as_uint8;
+    data->data.as_uint8 += 2 * count;
+    data->size_bytes -= 2 * count;
+    // PostgreSQL weight counts base-10000 groups to the left of the radix point,
+    // starting at zero. Convert the last stored group to a power of ten.
+    exponent = 4 * (weight + 1 - count);
+    return NANOARROW_OK;
+  }
+
+  ArrowErrorCode ReadDigits(std::string& digits) const {
+    digits.clear();
+    digits.reserve(4 * count);
+    for (int i = 0; i < count; ++i) {
+      int group = Group(i);
+      if (group > 9999) {
+        return EINVAL;
+      }
+      char part[4];
+      for (int j = 3; j >= 0; --j) {
+        part[j] = static_cast<char>('0' + group % 10);
+        group /= 10;
+      }
+      digits.append(part, sizeof(part));
+    }
+    const auto first = digits.find_first_not_of('0');
+    if (first == std::string::npos) {
+      digits = "0";
+    } else {
+      digits.erase(0, first);
+    }
+    return NANOARROW_OK;
+  }
+};
+
+// Converts COPY resulting from the Postgres NUMERIC type into a string.
 // Rewritten based on the Postgres implementation of NUMERIC cast to string in
 // src/backend/utils/adt/numeric.c : get_str_from_var() (Note that in the initial source,
 // DEC_DIGITS is always 4 and DBASE is always 10000).
@@ -321,34 +425,12 @@ class PostgresCopyNumericFieldReader : public PostgresCopyFieldReader {
       return ArrowArrayAppendNull(array, 1);
     }
 
-    // Read the input
-    if (data->size_bytes < static_cast<int64_t>(4 * sizeof(int16_t))) [[unlikely]] {
-      ArrowErrorSet(error,
-                    "Expected at least %d bytes of field data for numeric copy data but "
-                    "only %d bytes of input remain",
-                    static_cast<int>(4 * sizeof(int16_t)),
-                    static_cast<int>(data->size_bytes));  // NOLINT(runtime/int)
-      return EINVAL;
-    }
-
-    int16_t ndigits = ReadUnsafe<int16_t>(data);
-    int16_t weight = ReadUnsafe<int16_t>(data);
-    uint16_t sign = ReadUnsafe<uint16_t>(data);
-    uint16_t dscale = ReadUnsafe<uint16_t>(data);
-
-    if (data->size_bytes < static_cast<int64_t>(ndigits * sizeof(int16_t))) [[unlikely]] {
-      ArrowErrorSet(error,
-                    "Expected at least %d bytes of field data for numeric digits copy "
-                    "data but only %d bytes of input remain",
-                    static_cast<int>(ndigits * sizeof(int16_t)),
-                    static_cast<int>(data->size_bytes));  // NOLINT(runtime/int)
-      return EINVAL;
-    }
-
-    digits_.clear();
-    for (int16_t i = 0; i < ndigits; i++) {
-      digits_.push_back(ReadUnsafe<int16_t>(data));
-    }
+    NumericValue numeric;
+    NANOARROW_RETURN_NOT_OK(numeric.Read(data, field_size_bytes));
+    const auto ndigits = numeric.count;
+    const auto weight = numeric.weight;
+    const auto sign = numeric.sign;
+    const auto dscale = numeric.dscale;
 
     // Handle special values
     std::string special_value;
@@ -401,7 +483,7 @@ class PostgresCopyNumericFieldReader : public PostgresCopyFieldReader {
     // ...then digits before the decimal point
     int d;
     int d1;
-    int16_t dig;
+    uint16_t dig;
 
     if (weight < 0) {
       d = weight + 1;
@@ -409,7 +491,10 @@ class PostgresCopyNumericFieldReader : public PostgresCopyFieldReader {
     } else {
       for (d = 0; d <= weight; d++) {
         if (d < ndigits) {
-          dig = digits_[d];
+          dig = numeric.Group(d);
+          if (dig > 9999) {
+            return EINVAL;
+          }
         } else {
           dig = 0;
         }
@@ -441,7 +526,10 @@ class PostgresCopyNumericFieldReader : public PostgresCopyFieldReader {
 
       for (int i = 0; i < dscale; d++, i += kDecDigits) {
         if (d >= 0 && d < ndigits) {
-          dig = digits_[d];
+          dig = numeric.Group(d);
+          if (dig > 9999) {
+            return EINVAL;
+          }
         } else {
           dig = 0;
         }
@@ -468,145 +556,37 @@ class PostgresCopyNumericFieldReader : public PostgresCopyFieldReader {
   }
 
  private:
-  std::vector<int16_t> digits_;
-
   // Number of decimal digits per Postgres digit
   static const int kDecDigits = 4;
   // The "base" of the Postgres representation (i.e., each "digit" is 0 to 9999)
   static const int kNBase = 10000;
 };
 
-class PostgresCopyNumericValueReader : public PostgresCopyFieldReader {
+class PostgresCopyNumericAsFloat64FieldReader : public PostgresCopyFieldReader {
  public:
-  PostgresCopyNumericValueReader(const ArrowSchemaView& schema, bool nan_as_null)
-      : floating_(schema.type == NANOARROW_TYPE_DOUBLE), nan_as_null_(nan_as_null) {
-    if (!floating_) {
-      ArrowDecimalInit(&decimal_, schema.decimal_bitwidth, schema.decimal_precision,
-                       schema.decimal_scale);
-    }
-  }
-
   ArrowErrorCode Read(ArrowBufferView* data, int32_t size, ArrowArray* array,
                       ArrowError* error) override {
     if (size < 0) {
       return ArrowArrayAppendNull(array, 1);
     }
-    if (size < 8 || size > data->size_bytes) {
-      return EINVAL;
-    }
-    const auto count = ReadUnsafe<uint16_t>(data);
-    const auto weight = ReadUnsafe<int16_t>(data);
-    const auto sign = ReadUnsafe<uint16_t>(data);
-    ReadUnsafe<uint16_t>(data);  // Display scale
-    if (size != 8 + 2 * count) {
-      return EINVAL;
-    }
-    if (sign == kNumericNAN || sign == kNumericPinf || sign == kNumericNinf) {
-      if (count != 0) {
-        return EINVAL;
+    NumericValue numeric;
+    NANOARROW_RETURN_NOT_OK(numeric.Read(data, size));
+    if (numeric.IsSpecial()) {
+      double value = std::numeric_limits<double>::infinity();
+      if (numeric.sign == kNumericNAN) {
+        value = std::numeric_limits<double>::quiet_NaN();
       }
-      if (floating_) {
-        double value = std::numeric_limits<double>::infinity();
-        if (sign == kNumericNAN) {
-          value = std::numeric_limits<double>::quiet_NaN();
-        }
-        return ArrowArrayAppendDouble(array, sign == kNumericNinf ? -value : value);
-      }
-      if (sign == kNumericNAN && nan_as_null_) {
-        return ArrowArrayAppendNull(array, 1);
-      }
-      ArrowErrorSet(error, "Cannot represent numeric NaN or infinity as Arrow decimal");
-      return EINVAL;
+      return ArrowArrayAppendDouble(array, numeric.sign == kNumericNinf ? -value : value);
     }
-    if (sign != 0 && sign != kNumericNeg) {
-      return EINVAL;
+    NANOARROW_RETURN_NOT_OK(numeric.ReadDigits(digits_));
+    digits_.push_back('e');
+    digits_ += std::to_string(numeric.exponent);
+    double value;
+    if (!ParseFloat(digits_, value)) {
+      ArrowErrorSet(error, "Numeric value exceeds float64 range");
+      return ERANGE;
     }
-    // PostgreSQL weight counts base-10000 groups to the left of the radix point,
-    // starting at zero. Convert the last stored group to a power of ten.
-    int exponent = 4 * (weight + 1 - count);
-    // Four base-10000 groups fit in int64. Use the wide path if rescaling
-    // might overflow or the declared precision still needs checking.
-    if (!floating_ && count <= 4) {
-      int shift = exponent + decimal_.scale;
-      if (4 * count + (std::max)(shift, 0) <=
-          (std::min)(decimal_.precision, int32_t{18})) {
-        int64_t coefficient = 0;
-        for (int i = 0; i < count; ++i) {
-          auto group = ReadUnsafe<uint16_t>(data);
-          if (group > 9999) {
-            return EINVAL;
-          }
-          coefficient = coefficient * 10000 + group;
-        }
-        while (shift < 0 && coefficient != 0) {
-          if (coefficient % 10) {
-            return ERANGE;
-          }
-          coefficient /= 10;
-          ++shift;
-        }
-        while (shift > 0) {
-          coefficient *= 10;
-          --shift;
-        }
-        ArrowDecimalSetInt(&decimal_, sign ? -coefficient : coefficient);
-        return ArrowArrayAppendDecimal(array, &decimal_);
-      }
-    }
-    auto& digits = digits_;
-    digits.clear();
-    digits.reserve(4 * count);
-    for (int i = 0; i < count; ++i) {
-      int group = ReadUnsafe<uint16_t>(data);
-      if (group > 9999) {
-        return EINVAL;
-      }
-      char part[4];
-      for (int j = 3; j >= 0; --j) {
-        part[j] = static_cast<char>('0' + group % 10);
-        group /= 10;
-      }
-      digits.append(part, sizeof(part));
-    }
-    const auto first = digits.find_first_not_of('0');
-    if (first == std::string::npos) {
-      digits = "0";
-      exponent = 0;
-    } else {
-      digits.erase(0, first);
-    }
-    if (floating_) {
-      digits.push_back('e');
-      digits += std::to_string(exponent);
-      double value;
-      if (!ParseFloat(digits, value)) {
-        ArrowErrorSet(error, "Numeric value exceeds float64 range");
-        return ERANGE;
-      }
-      return ArrowArrayAppendDouble(array, sign ? -value : value);
-    }
-    if (digits != "0") {
-      exponent += decimal_.scale;
-      if (static_cast<int>(digits.size()) + exponent > decimal_.precision) {
-        return ERANGE;
-      }
-      if (exponent >= 0) {
-        digits.append(exponent, '0');
-      } else {
-        if (static_cast<int>(digits.size()) <= -exponent ||
-            digits.find_first_not_of('0', digits.size() + exponent) !=
-                std::string::npos) {
-          return ERANGE;
-        }
-        digits.resize(digits.size() + exponent);
-      }
-    }
-    if (sign) {
-      digits.insert(0, 1, '-');
-    }
-    NANOARROW_RETURN_NOT_OK(
-        ArrowDecimalSetDigits(&decimal_, ArrowCharView(digits.c_str())));
-    return ArrowArrayAppendDecimal(array, &decimal_);
+    return ArrowArrayAppendDouble(array, numeric.sign == kNumericNeg ? -value : value);
   }
 
  private:
@@ -635,7 +615,93 @@ class PostgresCopyNumericValueReader : public PostgresCopyFieldReader {
   }
 
   std::string digits_;
-  bool floating_;
+};
+
+class PostgresCopyNumericAsDecimalFieldReader : public PostgresCopyFieldReader {
+ public:
+  PostgresCopyNumericAsDecimalFieldReader(const ArrowSchemaView& schema, bool nan_as_null)
+      : nan_as_null_(nan_as_null) {
+    ArrowDecimalInit(&decimal_, schema.decimal_bitwidth, schema.decimal_precision,
+                     schema.decimal_scale);
+  }
+
+  ArrowErrorCode Read(ArrowBufferView* data, int32_t size, ArrowArray* array,
+                      ArrowError* error) override {
+    if (size < 0) {
+      return ArrowArrayAppendNull(array, 1);
+    }
+    NumericValue numeric;
+    NANOARROW_RETURN_NOT_OK(numeric.Read(data, size));
+    if (numeric.IsSpecial()) {
+      if (numeric.sign == kNumericNAN && nan_as_null_) {
+        return ArrowArrayAppendNull(array, 1);
+      }
+      ArrowErrorSet(error, "Cannot represent numeric NaN or infinity as Arrow decimal");
+      return EINVAL;
+    }
+
+    if (numeric.count == 0) {
+      ArrowDecimalSetInt(&decimal_, 0);
+      return ArrowArrayAppendDecimal(array, &decimal_);
+    }
+
+    const int shift = numeric.exponent + decimal_.scale;
+    // A partial group can contribute up to three trailing padding zeros.
+    // Count significant digits before accumulating, including any rescaling.
+    if (shift >= -3 && numeric.count <= 11) {
+      int digits = 4 * numeric.count + shift;
+      if (digits > 18 || digits > decimal_.precision) {
+        const auto first = numeric.Group(0);
+        digits -= (first < 1000) + (first < 100) + (first < 10);
+      }
+      if (digits <= decimal_.precision && digits <= 18) {
+        int64_t coefficient;
+        NANOARROW_RETURN_NOT_OK(numeric.Coefficient(shift, &coefficient));
+        ArrowDecimalSetInt(&decimal_,
+                           numeric.sign == kNumericNeg ? -coefficient : coefficient);
+        return ArrowArrayAppendDecimal(array, &decimal_);
+      } else if (digits <= decimal_.precision && digits <= 38) {
+        UInt128 coefficient;
+        NANOARROW_RETURN_NOT_OK(numeric.Coefficient(shift, &coefficient));
+        ArrowDecimalSetInt(&decimal_, 0);
+        const int low = decimal_.low_word_index;
+        decimal_.words[low] = static_cast<uint64_t>(coefficient);
+        decimal_.words[low == 0 ? 1 : low - 1] = static_cast<uint64_t>(coefficient >> 64);
+        if (numeric.sign == kNumericNeg) {
+          ArrowDecimalNegate(&decimal_);
+        }
+        return ArrowArrayAppendDecimal(array, &decimal_);
+      }
+    }
+    auto& digits = digits_;
+    NANOARROW_RETURN_NOT_OK(numeric.ReadDigits(digits));
+    int exponent = numeric.exponent;
+    if (digits != "0") {
+      exponent += decimal_.scale;
+      if (static_cast<int>(digits.size()) + exponent > decimal_.precision) {
+        return ERANGE;
+      }
+      if (exponent >= 0) {
+        digits.append(exponent, '0');
+      } else {
+        if (static_cast<int>(digits.size()) <= -exponent ||
+            digits.find_first_not_of('0', digits.size() + exponent) !=
+                std::string::npos) {
+          return ERANGE;
+        }
+        digits.resize(digits.size() + exponent);
+      }
+    }
+    if (numeric.sign == kNumericNeg) {
+      digits.insert(0, 1, '-');
+    }
+    NANOARROW_RETURN_NOT_OK(
+        ArrowDecimalSetDigits(&decimal_, ArrowCharView(digits.c_str())));
+    return ArrowArrayAppendDecimal(array, &decimal_);
+  }
+
+ private:
+  std::string digits_;
   bool nan_as_null_;
   ArrowDecimal decimal_{};
 };
@@ -1045,15 +1111,6 @@ static inline ArrowErrorCode MakeCopyFieldReader(
   ArrowSchemaView schema_view;
   NANOARROW_RETURN_NOT_OK(ArrowSchemaViewInit(&schema_view, schema, nullptr));
 
-  if (pg_type.type_id() == PostgresTypeId::kNumeric &&
-      (schema_view.type == NANOARROW_TYPE_DOUBLE ||
-       schema_view.type == NANOARROW_TYPE_DECIMAL128 ||
-       schema_view.type == NANOARROW_TYPE_DECIMAL256)) {
-    *out = std::make_unique<PostgresCopyNumericValueReader>(schema_view,
-                                                            pg_type.NanAsNull());
-    return NANOARROW_OK;
-  }
-
   switch (schema_view.type) {
     case NANOARROW_TYPE_BOOL:
       switch (pg_type.type_id()) {
@@ -1103,8 +1160,20 @@ static inline ArrowErrorCode MakeCopyFieldReader(
           return ErrorCantConvert(error, pg_type, schema_view);
       }
 
+    case NANOARROW_TYPE_DECIMAL128:
+    case NANOARROW_TYPE_DECIMAL256:
+      if (pg_type.type_id() != PostgresTypeId::kNumeric) {
+        return ErrorCantConvert(error, pg_type, schema_view);
+      }
+      *out = std::make_unique<PostgresCopyNumericAsDecimalFieldReader>(
+          schema_view, pg_type.NanAsNull());
+      return NANOARROW_OK;
+
     case NANOARROW_TYPE_DOUBLE:
       switch (pg_type.type_id()) {
+        case PostgresTypeId::kNumeric:
+          *out = std::make_unique<PostgresCopyNumericAsFloat64FieldReader>();
+          return NANOARROW_OK;
         case PostgresTypeId::kFloat8:
           *out = std::make_unique<PostgresCopyNetworkEndianFieldReader<uint64_t>>();
           return NANOARROW_OK;
