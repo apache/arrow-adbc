@@ -2298,6 +2298,25 @@ TEST_F(PostgresStatementTest, NumericParserBoundaries) {
             9007199254740992.);
 }
 
+TEST_F(PostgresStatementTest, NumericFloat64Overflow) {
+  ASSERT_THAT(AdbcStatementNew(&connection, &statement, &error), IsOkStatus(&error));
+  ASSERT_THAT(
+      AdbcStatementSetOption(&statement, "adbc.postgresql.query.number_unbounded_type",
+                             "float64", &error),
+      IsOkStatus(&error));
+  ASSERT_THAT(AdbcStatementSetSqlQuery(&statement, "SELECT '1e1000'::numeric", &error),
+              IsOkStatus(&error));
+  adbc_validation::StreamReader reader;
+  ASSERT_THAT(AdbcStatementExecuteQuery(&statement, &reader.stream.value,
+                                        &reader.rows_affected, &error),
+              IsOkStatus(&error));
+  ASSERT_NO_FATAL_FAILURE(reader.GetSchema());
+  ASSERT_THAT(reader.MaybeNext(),
+              adbc_validation::IsErrno(ERANGE, &reader.stream.value, nullptr));
+  EXPECT_THAT(reader.stream->get_last_error(&reader.stream.value),
+              ::testing::HasSubstr("Numeric value exceeds float64 range"));
+}
+
 TEST_F(PostgresStatementTest, NumericOutputSchema) {
   ASSERT_THAT(AdbcStatementNew(&connection, &statement, &error), IsOkStatus(&error));
   ASSERT_THAT(AdbcStatementSetOption(&statement, "adbc.postgresql.query.number_type",

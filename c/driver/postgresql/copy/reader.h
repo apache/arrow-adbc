@@ -18,12 +18,13 @@
 #pragma once
 
 #include <algorithm>
+#include <cerrno>
 #include <charconv>
 #include <cinttypes>
+#include <cmath>
+#include <cstdlib>
 #include <limits>
-#include <locale>
 #include <memory>
-#include <sstream>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -595,11 +596,13 @@ class PostgresCopyNumericValueReader : public PostgresCopyFieldReader {
       if (result.ec == std::errc{}) return true;
     }
 #endif
-    // Preserve underflow-to-zero behavior on range errors, and support
-    // standard libraries without floating-point from_chars.
-    std::istringstream input(text);
-    input.imbue(std::locale::classic());
-    return static_cast<bool>(input >> value);
+    // The coefficient is an integer, so there is no locale-dependent radix point.
+    // Underflow can set ERANGE even when the result is a usable subnormal or zero.
+    const int saved_errno = errno;
+    char* end;
+    value = std::strtod(text.c_str(), &end);
+    errno = saved_errno;
+    return end == text.c_str() + text.size() && std::isfinite(value);
   }
 
   std::string digits_;
