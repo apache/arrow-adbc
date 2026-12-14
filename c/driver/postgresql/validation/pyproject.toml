@@ -25,4 +25,4 @@ dependencies = [
 ]
 
 [tool.uv.sources]
-adbc-drivers-validation = { git = "https://github.com/adbc-drivers/validation", rev = "aa396a762dfc729c395a46598d8a94036ca2df24" }
+adbc-drivers-validation = { git = "https://github.com/adbc-drivers/validation", rev = "f52b8ce6564ae7948aace14e0e19360430063dbf" }

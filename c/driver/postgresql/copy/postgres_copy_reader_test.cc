@@ -476,7 +476,7 @@ TEST(PostgresCopyUtilsTest, PostgresCopyReadNumericFloat64) {
   PostgresType input(PostgresTypeId::kRecord);
   input.AppendChild("col", PostgresType(PostgresTypeId::kNumeric));
   NumberOptions options;
-  options.number_unbounded_type = "float64";
+  options.number_unbounded_type = NumberUnboundedType::kFloat64;
   input.SetNumberOptions(options);
   PostgresCopyStreamTester tester;
   ASSERT_EQ(tester.Init(input), NANOARROW_OK);
@@ -500,7 +500,7 @@ TEST(PostgresCopyUtilsTest, PostgresCopyReadNumericFloat64) {
 
 TEST(PostgresCopyUtilsTest, PostgresCopyReadNumericDecimal) {
   for (int precision : {16, 76}) {
-    for (const std::string behavior : {"error", "null"}) {
+    for (auto behavior : {NumberNanBehavior::kError, NumberNanBehavior::kNull}) {
       ArrowBufferView data;
       data.data.as_uint8 = kTestPgCopyNumeric16_10;
       data.size_bytes = sizeof(kTestPgCopyNumeric16_10);
@@ -508,13 +508,13 @@ TEST(PostgresCopyUtilsTest, PostgresCopyReadNumericDecimal) {
       input.AppendChild("col", PostgresType(PostgresTypeId::kNumeric)
                                    .WithTypeModifier(4 + (precision << 16) + 10));
       NumberOptions options;
-      options.number_type = "decimal";
+      options.number_type = NumberType::kDecimal;
       options.number_nan_behavior = behavior;
       input.SetNumberOptions(options);
       PostgresCopyStreamTester tester;
       ASSERT_EQ(tester.Init(input), NANOARROW_OK);
       ArrowError error{};
-      if (behavior == "error") {
+      if (behavior == NumberNanBehavior::kError) {
         ASSERT_EQ(tester.ReadAll(&data, &error), EINVAL);
         EXPECT_NE(std::string(error.message).find("NaN"), std::string::npos);
         continue;

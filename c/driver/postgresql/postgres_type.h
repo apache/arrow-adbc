@@ -135,36 +135,70 @@ static inline const char* PostgresTypname(PostgresTypeId type_id);
 // PostgresTypeId::DOMAIN_, PostgresTypeId::RECORD, and PostgresTypeId::RANGE.
 static inline std::vector<PostgresTypeId> PostgresTypeIdAll(bool nested = true);
 
+enum class NumberType { kString, kDecimal, kFloat64 };
+enum class NumberUnboundedType { kString, kFloat64 };
+enum class NumberNanBehavior { kError, kNull };
+
 struct NumberOptions {
-  std::string_view number_type = "string";
-  std::string_view number_unbounded_type = "string";
-  std::string_view number_nan_behavior = "error";
+  NumberType number_type = NumberType::kString;
+  NumberUnboundedType number_unbounded_type = NumberUnboundedType::kString;
+  NumberNanBehavior number_nan_behavior = NumberNanBehavior::kError;
+
+  NumberType Resolve(int precision) const {
+    if (precision == 0 || (number_type == NumberType::kDecimal && precision > 76)) {
+      return number_unbounded_type == NumberUnboundedType::kFloat64 ? NumberType::kFloat64
+                                                                    : NumberType::kString;
+    }
+    return number_type;
+  }
 
   std::optional<std::string_view> Find(std::string_view key) const {
-    if (key == "adbc.postgresql.query.number_type") return number_type;
-    if (key == "adbc.postgresql.query.number_unbounded_type")
-      return number_unbounded_type;
-    if (key == "adbc.postgresql.query.number_nan_behavior") return number_nan_behavior;
+    if (key == "adbc.postgresql.query.number_type") {
+      switch (number_type) {
+        case NumberType::kString:
+          return "string";
+        case NumberType::kDecimal:
+          return "decimal";
+        case NumberType::kFloat64:
+          return "float64";
+      }
+    } else if (key == "adbc.postgresql.query.number_unbounded_type") {
+      return number_unbounded_type == NumberUnboundedType::kFloat64 ? "float64"
+                                                                    : "string";
+    } else if (key == "adbc.postgresql.query.number_nan_behavior") {
+      return number_nan_behavior == NumberNanBehavior::kError ? "error" : "null";
+    }
     return std::nullopt;
   }
 
   AdbcStatusCode Set(std::string_view key, const char* value) {
-    std::string_view input = value ? value : "";
-    if (key == "adbc.postgresql.query.number_nan_behavior") {
-      if (input != "error" && input != "null") return ADBC_STATUS_INVALID_ARGUMENT;
-      number_nan_behavior = input == "error" ? "error" : "null";
-    } else if (key == "adbc.postgresql.query.number_type") {
-      if (input == "decimal")
-        number_type = "decimal";
-      else if (input == "float64")
-        number_type = "float64";
-      else if (input == "string")
-        number_type = "string";
-      else
+    const std::string_view input = value ? value : "";
+    if (key == "adbc.postgresql.query.number_type") {
+      if (input == "string") {
+        number_type = NumberType::kString;
+      } else if (input == "decimal") {
+        number_type = NumberType::kDecimal;
+      } else if (input == "float64") {
+        number_type = NumberType::kFloat64;
+      } else {
         return ADBC_STATUS_INVALID_ARGUMENT;
+      }
     } else if (key == "adbc.postgresql.query.number_unbounded_type") {
-      if (input != "float64" && input != "string") return ADBC_STATUS_INVALID_ARGUMENT;
-      number_unbounded_type = input == "float64" ? "float64" : "string";
+      if (input == "string") {
+        number_unbounded_type = NumberUnboundedType::kString;
+      } else if (input == "float64") {
+        number_unbounded_type = NumberUnboundedType::kFloat64;
+      } else {
+        return ADBC_STATUS_INVALID_ARGUMENT;
+      }
+    } else if (key == "adbc.postgresql.query.number_nan_behavior") {
+      if (input == "error") {
+        number_nan_behavior = NumberNanBehavior::kError;
+      } else if (input == "null") {
+        number_nan_behavior = NumberNanBehavior::kNull;
+      } else {
+        return ADBC_STATUS_INVALID_ARGUMENT;
+      }
     } else {
       return ADBC_STATUS_NOT_FOUND;
     }
@@ -186,12 +220,16 @@ class PostgresType {
   void SetNumberOptions(const NumberOptions& options) {
     number_options_ = options;
     for (auto& child : children_) {
-      if (type_id_ == PostgresTypeId::kArray && typmod_) child.typmod_ = typmod_;
+      if (type_id_ == PostgresTypeId::kArray && typmod_) {
+        child.typmod_ = typmod_;
+      }
       child.SetNumberOptions(options);
     }
   }
 
-  bool NanAsNull() const { return number_options_.number_nan_behavior == "null"; }
+  bool NanAsNull() const {
+    return number_options_.number_nan_behavior == NumberNanBehavior::kNull;
+  }
 
   static PostgresType Unnamed(uint32_t oid) {
     return PostgresType(PostgresTypeId::kUnnamedArrowOpaque)
@@ -302,25 +340,19 @@ class PostgresType {
       case PostgresTypeId::kNumeric: {
         int modifier = typmod_.value_or(-1);
         int precision = modifier >= 4 ? (modifier - 4) >> 16 : 0;
-        auto mode = precision ? number_options_.number_type
-                              : number_options_.number_unbounded_type;
-        if (mode == "decimal" && precision > 76)
-          mode = number_options_.number_unbounded_type;
-        if (mode == "decimal") {
+        const auto mode = number_options_.Resolve(precision);
+        if (mode == NumberType::kDecimal) {
           int scale = ((((modifier - 4) & 2047) ^ 1024) - 1024);
           NANOARROW_RETURN_NOT_OK(ArrowSchemaSetTypeDecimal(
               schema,
               precision <= 38 ? NANOARROW_TYPE_DECIMAL128 : NANOARROW_TYPE_DECIMAL256,
               precision, scale));
-          break;
-        }
-        if (mode == "float64") {
+        } else if (mode == NumberType::kFloat64) {
           NANOARROW_RETURN_NOT_OK(ArrowSchemaSetType(schema, NANOARROW_TYPE_DOUBLE));
-          break;
+        } else {
+          NANOARROW_RETURN_NOT_OK(ArrowSchemaSetType(schema, NANOARROW_TYPE_STRING));
+          NANOARROW_RETURN_NOT_OK(AddPostgresTypeMetadata(schema, vendor_name));
         }
-        NANOARROW_RETURN_NOT_OK(ArrowSchemaSetType(schema, NANOARROW_TYPE_STRING));
-        NANOARROW_RETURN_NOT_OK(AddPostgresTypeMetadata(schema, vendor_name));
-
         break;
       }
 

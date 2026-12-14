@@ -58,10 +58,11 @@ class PqResultArrayReader {
     bind_stream_->SetBind(stream);
   }
 
-  void SetVendorName(std::string_view vendor_name, const NumberOptions& options) {
-    number_options_ = options;
+  void SetVendorName(std::string_view vendor_name) {
     vendor_name_ = std::string(vendor_name);
   }
+
+  void SetNumberOptions(const NumberOptions& options) { number_options_ = options; }
 
   int GetSchema(struct ArrowSchema* out);
   int GetNext(struct ArrowArray* out);

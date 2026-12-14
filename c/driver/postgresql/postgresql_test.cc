@@ -2352,6 +2352,16 @@ TEST_F(PostgresStatementTest, NumericOutputSchema) {
       EXPECT_STREQ(schema->children[2]->children[0]->format, "d:39,2,256");
       EXPECT_STREQ(schema->children[3]->format, "g");
       EXPECT_STREQ(schema->children[4]->format, "g");
+      for (int i = 0; i < 5; ++i) {
+        const auto* field = schema->children[i];
+        if (i == 2) {
+          field = field->children[0];
+        }
+        EXPECT_FALSE(
+            ArrowMetadataHasKey(field->metadata, ArrowCharView("ARROW:extension:name")));
+        EXPECT_FALSE(ArrowMetadataHasKey(field->metadata,
+                                         ArrowCharView("ARROW:extension:metadata")));
+      }
     }
     ASSERT_NO_FATAL_FAILURE(reader.Next());
     for (int i = 0; i < 2; ++i) {
@@ -2399,6 +2409,14 @@ TEST_F(PostgresStatementTest, NumericTypeModifier) {
             EXPECT_STREQ(schema->children[i]->format, "u");
             EXPECT_EQ(std::string(value.data, value.size_bytes),
                       (i == 0 || i == 2) ? "1900557" : "-1");
+            ArrowStringView extension{};
+            ASSERT_EQ(
+                ArrowMetadataGetValue(schema->children[i]->metadata,
+                                      ArrowCharView("ARROW:extension:name"), &extension),
+                NANOARROW_OK);
+            ASSERT_NE(extension.data, nullptr);
+            EXPECT_EQ(std::string_view(extension.data, extension.size_bytes),
+                      "arrow.opaque");
           }
         }
       }
