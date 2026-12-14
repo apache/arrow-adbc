@@ -79,6 +79,12 @@ def test_reader_methods() -> None:
     with _make_reader() as reader:
         assert reader.schema == schema
 
+    with _make_reader() as reader:
+        batch = next(reader)
+        assert batch == batches[0]
+        with pytest.raises(StopIteration):
+            next(reader)
+
 
 def test_check_error_with_released_stream():
     """check_error must re-raise when c_stream.release is NULL."""
