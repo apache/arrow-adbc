@@ -37,6 +37,7 @@ enum class NumberUnboundedType {
   kString,
   kFloat64,
 };
+
 /// \brief When reading Postgres NUMBER into decimal or float, what to do with NaN values
 ///   (either error, or substitute null).
 enum class NumberNanBehavior { kError, kNull };
@@ -48,11 +49,23 @@ struct InferSchemaOptions {
   NumberUnboundedType number_unbounded_type = NumberUnboundedType::kString;
 
   NumberType ResolveNumberType(int precision) const {
-    if (precision == 0 || (number_type == NumberType::kDecimal && precision > 76)) {
-      return number_unbounded_type == NumberUnboundedType::kFloat64 ? NumberType::kFloat64
-                                                                    : NumberType::kString;
+    const auto unbounded = number_unbounded_type == NumberUnboundedType::kFloat64
+                               ? NumberType::kFloat64
+                               : NumberType::kString;
+    if (precision == 0) {
+      return unbounded;
     }
-    return number_type;
+
+    switch (number_type) {
+      case NumberType::kString:
+        [[fallthrough]];
+      case NumberType::kFloat64:
+        return number_type;
+      case NumberType::kDecimal:
+        // Decimal256 supports at most 76 digits.
+        return precision <= 76 ? NumberType::kDecimal : unbounded;
+    }
+    return unbounded;
   }
 };
 
