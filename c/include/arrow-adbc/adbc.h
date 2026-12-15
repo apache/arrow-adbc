@@ -934,6 +934,53 @@ const struct AdbcError* AdbcErrorFromArrayStream(struct ArrowArrayStream* stream
 /// \since ADBC API revision 1.1.0
 #define ADBC_STATEMENT_OPTION_MAX_PROGRESS "adbc.statement.exec.max_progress"
 
+/// \brief The name of the canonical option for enabling or disabling XDBC
+///   origin metadata on result set schema fields.
+///
+/// When enabled, drivers should attach available origin metadata
+/// (ADBC_METADATA_XDBC_CATALOG_NAME, ADBC_METADATA_XDBC_SCHEMA_NAME,
+/// ADBC_METADATA_XDBC_TABLE_NAME, and ADBC_METADATA_XDBC_COLUMN_NAME) to the
+/// ArrowSchema fields returned by AdbcStatementExecuteQuery and
+/// AdbcStatementExecuteSchema.  The default is driver-defined (drivers where
+/// the metadata is available from the wire protocol at no extra cost may
+/// default to enabled; others may default to disabled).
+///
+/// The value should be ADBC_OPTION_VALUE_ENABLED or
+/// ADBC_OPTION_VALUE_DISABLED.  The type is char*.
+///
+/// \see AdbcStatementSetOption
+/// \since ADBC API revision 1.2.0
+#define ADBC_STATEMENT_OPTION_XDBC_METADATA "adbc.statement.exec.xdbc_metadata"
+
+/// \brief ArrowSchema field metadata key for the source catalog name of a
+///   result set column, if available.
+///
+/// \see ADBC_STATEMENT_OPTION_XDBC_METADATA
+/// \since ADBC API revision 1.2.0
+#define ADBC_METADATA_XDBC_CATALOG_NAME "ADBC:xdbc:catalog_name"
+
+/// \brief ArrowSchema field metadata key for the source schema name of a
+///   result set column, if available.
+///
+/// \see ADBC_STATEMENT_OPTION_XDBC_METADATA
+/// \since ADBC API revision 1.2.0
+#define ADBC_METADATA_XDBC_SCHEMA_NAME "ADBC:xdbc:schema_name"
+
+/// \brief ArrowSchema field metadata key for the source table name of a
+///   result set column, if available.
+///
+/// \see ADBC_STATEMENT_OPTION_XDBC_METADATA
+/// \since ADBC API revision 1.2.0
+#define ADBC_METADATA_XDBC_TABLE_NAME "ADBC:xdbc:table_name"
+
+/// \brief ArrowSchema field metadata key for the original source column name
+///   of a result set column (distinct from an aliased field name), if
+///   available.
+///
+/// \see ADBC_STATEMENT_OPTION_XDBC_METADATA
+/// \since ADBC API revision 1.2.0
+#define ADBC_METADATA_XDBC_COLUMN_NAME "ADBC:xdbc:column_name"
+
 /// \brief The name of the canonical option for setting the isolation
 ///   level of a transaction.
 ///
