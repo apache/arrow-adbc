@@ -58,21 +58,18 @@ class PqResultArrayReader {
     bind_stream_->SetBind(stream);
   }
 
-  void SetVendorName(std::string_view vendor_name) {
-    vendor_name_ = std::string(vendor_name);
-  }
-
-  void SetNumberOptions(const NumberOptions& options) { number_options_ = options; }
-
   int GetSchema(struct ArrowSchema* out);
   int GetNext(struct ArrowArray* out);
   const char* GetLastError();
 
-  Status ToArrayStream(int64_t* affected_rows, struct ArrowArrayStream* out);
-
-  Status Initialize(int64_t* affected_rows);
+  Status ToArrayStream(const InferSchemaOptions& infer_schema,
+                       const ConvertOptions& convert, int64_t* affected_rows,
+                       struct ArrowArrayStream* out);
 
  private:
+  Status Initialize(const InferSchemaOptions& infer_schema, const ConvertOptions& convert,
+                    int64_t* affected_rows);
+
   PGconn* conn_;
   PqResultHelper helper_;
   std::unique_ptr<BindStream> bind_stream_;
@@ -80,8 +77,6 @@ class PqResultArrayReader {
   std::vector<std::unique_ptr<PostgresCopyFieldReader>> field_readers_;
   nanoarrow::UniqueSchema schema_;
   bool autocommit_;
-  std::string vendor_name_;
-  NumberOptions number_options_;
   struct AdbcError error_;
   struct ArrowError na_error_;
 
@@ -92,9 +87,7 @@ class PqResultArrayReader {
         type_resolver_(std::move(other->type_resolver_)),
         field_readers_(std::move(other->field_readers_)),
         schema_(std::move(other->schema_)),
-        autocommit_(other->autocommit_),
-        vendor_name_(std::move(other->vendor_name_)),
-        number_options_(other->number_options_) {
+        autocommit_(other->autocommit_) {
     ArrowErrorInit(&na_error_);
     error_ = ADBC_ERROR_INIT;
   }

@@ -2344,16 +2344,21 @@ TEST_F(PostgresStatementTest, NumericOutputSchema) {
       AdbcStatementSetOption(&statement, "adbc.postgresql.query.number_unbounded_type",
                              "float64", &error),
       IsOkStatus(&error));
+  ASSERT_THAT(
+      AdbcStatementSetOption(&statement, "adbc.postgresql.query.number_nan_behavior",
+                             "null", &error),
+      IsOkStatus(&error));
   for (auto use_copy : {"true", "false"}) {
     ASSERT_THAT(
         AdbcStatementSetOption(&statement, "adbc.postgresql.use_copy", use_copy, &error),
         IsOkStatus(&error));
-    ASSERT_THAT(AdbcStatementSetSqlQuery(
-                    &statement,
-                    "SELECT 1200::numeric(38,-2), 0.00001::numeric(3,5),"
-                    " ARRAY[1.25]::numeric(39,2)[], 0::numeric(77,2), 1::numeric",
-                    &error),
-                IsOkStatus(&error));
+    ASSERT_THAT(
+        AdbcStatementSetSqlQuery(
+            &statement,
+            "SELECT 1200::numeric(38,-2), 0.00001::numeric(3,5),"
+            " ARRAY[1.25, 'NaN'::numeric]::numeric(39,2)[], 0::numeric(77,2), 1::numeric",
+            &error),
+        IsOkStatus(&error));
     nanoarrow::UniqueSchema described;
     ASSERT_THAT(AdbcStatementExecuteSchema(&statement, described.get(), &error),
                 IsOkStatus(&error));
@@ -2382,6 +2387,10 @@ TEST_F(PostgresStatementTest, NumericOutputSchema) {
       }
     }
     ASSERT_NO_FATAL_FAILURE(reader.Next());
+    const auto* elements = reader.array_view->children[2]->children[0];
+    ASSERT_EQ(elements->length, 2);
+    EXPECT_FALSE(ArrowArrayViewIsNull(elements, 0));
+    EXPECT_TRUE(ArrowArrayViewIsNull(elements, 1));
     for (int i = 0; i < 2; ++i) {
       ArrowDecimal dec;
       ArrowDecimalInit(&dec, 128, i == 0 ? 38 : 3, i == 0 ? -2 : 5);

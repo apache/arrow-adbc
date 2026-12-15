@@ -1106,7 +1106,7 @@ static inline ArrowErrorCode ErrorCantConvert(ArrowError* error,
 }
 
 static inline ArrowErrorCode MakeCopyFieldReader(
-    const PostgresType& pg_type, ArrowSchema* schema,
+    const PostgresType& pg_type, ArrowSchema* schema, const ConvertOptions& options,
     std::unique_ptr<PostgresCopyFieldReader>* out, ArrowError* error) {
   ArrowSchemaView schema_view;
   NANOARROW_RETURN_NOT_OK(ArrowSchemaViewInit(&schema_view, schema, nullptr));
@@ -1166,7 +1166,7 @@ static inline ArrowErrorCode MakeCopyFieldReader(
         return ErrorCantConvert(error, pg_type, schema_view);
       }
       *out = std::make_unique<PostgresCopyNumericAsDecimalFieldReader>(
-          schema_view, pg_type.NanAsNull());
+          schema_view, options.number_nan_behavior == NumberNanBehavior::kNull);
       return NANOARROW_OK;
 
     case NANOARROW_TYPE_DOUBLE:
@@ -1229,7 +1229,7 @@ static inline ArrowErrorCode MakeCopyFieldReader(
 
           std::unique_ptr<PostgresCopyFieldReader> child_reader;
           NANOARROW_RETURN_NOT_OK(MakeCopyFieldReader(
-              pg_type.child(0), schema->children[0], &child_reader, error));
+              pg_type.child(0), schema->children[0], options, &child_reader, error));
           array_reader->InitChild(std::move(child_reader));
 
           *out = std::move(array_reader);
@@ -1241,8 +1241,8 @@ static inline ArrowErrorCode MakeCopyFieldReader(
           array_reader->Init(int2type.Array(0, "int2vector"));
 
           std::unique_ptr<PostgresCopyFieldReader> child_reader;
-          NANOARROW_RETURN_NOT_OK(
-              MakeCopyFieldReader(int2type, schema->children[0], &child_reader, error));
+          NANOARROW_RETURN_NOT_OK(MakeCopyFieldReader(int2type, schema->children[0],
+                                                      options, &child_reader, error));
           array_reader->InitChild(std::move(child_reader));
 
           *out = std::move(array_reader);
@@ -1270,7 +1270,7 @@ static inline ArrowErrorCode MakeCopyFieldReader(
           for (int64_t i = 0; i < pg_type.n_children(); i++) {
             std::unique_ptr<PostgresCopyFieldReader> child_reader;
             NANOARROW_RETURN_NOT_OK(MakeCopyFieldReader(
-                pg_type.child(i), schema->children[i], &child_reader, error));
+                pg_type.child(i), schema->children[i], options, &child_reader, error));
             record_reader->AppendChild(std::move(child_reader));
           }
 
@@ -1343,15 +1343,15 @@ class PostgresCopyStreamReader {
   int64_t array_size_approx_bytes() const { return array_size_approx_bytes_; }
 
   ArrowErrorCode SetOutputSchema(ArrowSchema* schema, ArrowError* error) {
-    if (std::string(schema_->format) != "+s") [[unlikely]] {
+    if (!schema->format || std::string_view(schema->format) != "+s") [[unlikely]] {
       ArrowErrorSet(
           error,
           "Expected output schema of type struct but got output schema with format '%s'",
-          schema_->format);  // NOLINT(runtime/int)
+          schema->format ? schema->format : "(null)");  // NOLINT(runtime/int)
       return EINVAL;
     }
 
-    if (schema_->n_children != root_reader_.InputType().n_children()) [[unlikely]] {
+    if (schema->n_children != root_reader_.InputType().n_children()) [[unlikely]] {
       ArrowErrorSet(error,
                     "Expected output schema with %ld columns to match Postgres input but "
                     "got schema with %ld columns",
@@ -1365,15 +1365,14 @@ class PostgresCopyStreamReader {
     return NANOARROW_OK;
   }
 
-  ArrowErrorCode InferOutputSchema(const std::string& vendor_name, ArrowError* error) {
+  ArrowErrorCode InferOutputSchema(const InferSchemaOptions& options, ArrowError* error) {
     schema_.reset();
     ArrowSchemaInit(schema_.get());
-    NANOARROW_RETURN_NOT_OK(
-        root_reader_.InputType().SetSchema(schema_.get(), vendor_name));
+    NANOARROW_RETURN_NOT_OK(root_reader_.InputType().SetSchema(schema_.get(), options));
     return NANOARROW_OK;
   }
 
-  ArrowErrorCode InitFieldReaders(ArrowError* error) {
+  ArrowErrorCode InitFieldReaders(const ConvertOptions& options, ArrowError* error) {
     if (schema_->release == nullptr) [[unlikely]] {
       return EINVAL;
     }
@@ -1383,8 +1382,8 @@ class PostgresCopyStreamReader {
     for (int64_t i = 0; i < root_type.n_children(); i++) {
       const PostgresType& child_type = root_type.child(i);
       std::unique_ptr<PostgresCopyFieldReader> child_reader;
-      NANOARROW_RETURN_NOT_OK(
-          MakeCopyFieldReader(child_type, schema_->children[i], &child_reader, error));
+      NANOARROW_RETURN_NOT_OK(MakeCopyFieldReader(child_type, schema_->children[i],
+                                                  options, &child_reader, error));
       root_reader_.AppendChild(std::move(child_reader));
     }
 

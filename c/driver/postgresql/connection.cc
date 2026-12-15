@@ -679,7 +679,7 @@ AdbcStatusCode PostgresConnection::GetObjects(
 AdbcStatusCode PostgresConnection::GetOption(const char* option, char* value,
                                              size_t* length, struct AdbcError* error) {
   std::string output;
-  if (auto found = number_options_.Find(option); found) {
+  if (auto found = query_options_.Find(option); found) {
     output = *found;
   } else if (std::strcmp(option, ADBC_CONNECTION_OPTION_CURRENT_CATALOG) == 0) {
     output = PQdb(conn_);
@@ -1146,8 +1146,9 @@ AdbcStatusCode PostgresConnection::GetTableSchema(const char* catalog,
       break;
     }
     CHECK_NA(INTERNAL,
-             pg_type.WithFieldName(colname).SetSchema(uschema->children[row_counter],
-                                                      std::string(VendorName())),
+             pg_type.WithFieldName(colname).SetSchema(
+                 uschema->children[row_counter],
+                 InferSchemaOptions{.vendor_name = std::string(VendorName())}),
              error);
     row_counter++;
   }
@@ -1246,7 +1247,7 @@ AdbcStatusCode PostgresConnection::Rollback(struct AdbcError* error) {
 
 AdbcStatusCode PostgresConnection::SetOption(const char* key, const char* value,
                                              struct AdbcError* error) {
-  if (auto status = number_options_.Set(key, value); status != ADBC_STATUS_NOT_FOUND) {
+  if (auto status = query_options_.Set(key, value); status != ADBC_STATUS_NOT_FOUND) {
     if (status != ADBC_STATUS_OK) {
       InternalAdbcSetError(error, "Invalid value for %s", key);
     }

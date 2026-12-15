@@ -331,7 +331,8 @@ AdbcStatusCode PostgresStatement::New(struct AdbcConnection* connection,
   connection_ =
       *reinterpret_cast<std::shared_ptr<PostgresConnection>*>(connection->private_data);
   type_resolver_ = connection_->type_resolver();
-  number_options_ = connection_->number_options();
+  query_options_ = connection_->query_options();
+  query_options_.infer_schema.vendor_name = connection_->VendorName();
   use_copy_ = connection_->use_copy();
   ClearResult();
   return ADBC_STATUS_OK;
@@ -574,15 +575,17 @@ AdbcStatusCode PostgresStatement::ResolveCopyTargetTypes(
   return ADBC_STATUS_OK;
 }
 
-AdbcStatusCode PostgresStatement::ExecuteBind(struct ArrowArrayStream* stream,
-                                              int64_t* rows_affected,
-                                              struct AdbcError* error) {
+AdbcStatusCode PostgresStatement::ExecuteWithoutCopy(struct ArrowArrayStream* stream,
+                                                     int64_t* rows_affected,
+                                                     struct AdbcError* error) {
   PqResultArrayReader reader(connection_->conn(), type_resolver_, query_);
-  reader.SetAutocommit(connection_->autocommit());
-  reader.SetBind(&bind_);
-  reader.SetVendorName(connection_->VendorName());
-  reader.SetNumberOptions(number_options_);
-  RAISE_STATUS(error, reader.ToArrayStream(rows_affected, stream));
+  if (bind_.release) {
+    reader.SetAutocommit(connection_->autocommit());
+    reader.SetBind(&bind_);
+  }
+  RAISE_STATUS(error,
+               reader.ToArrayStream(query_options_.infer_schema, query_options_.convert,
+                                    rows_affected, stream));
   return ADBC_STATUS_OK;
 }
 
@@ -603,19 +606,8 @@ AdbcStatusCode PostgresStatement::ExecuteQuery(struct ArrowArrayStream* stream,
 
   RAISE_ADBC(connection_->EnsureTransaction(error));
 
-  // Use a dedicated path to handle parameter binding
-  if (bind_.release != nullptr) {
-    return ExecuteBind(stream, rows_affected, error);
-  }
-
-  // If we have been requested to avoid COPY or there is no output requested,
-  // execute using the PqResultArrayReader.
-  if (!stream || !use_copy()) {
-    PqResultArrayReader reader(connection_->conn(), type_resolver_, query_);
-    reader.SetVendorName(connection_->VendorName());
-    reader.SetNumberOptions(number_options_);
-    RAISE_STATUS(error, reader.ToArrayStream(rows_affected, stream));
-    return ADBC_STATUS_OK;
+  if (bind_.release || !stream || !use_copy()) {
+    return ExecuteWithoutCopy(stream, rows_affected, error);
   }
 
   PqResultHelper helper(connection_->conn(), query_);
@@ -627,28 +619,25 @@ AdbcStatusCode PostgresStatement::ExecuteQuery(struct ArrowArrayStream* stream,
   // (i.e., executed on the first call to GetSchema() or GetNext()).
   PostgresType root_type;
   RAISE_STATUS(error, helper.ResolveOutputTypes(*type_resolver_, &root_type));
-  root_type.SetNumberOptions(number_options_);
 
   // If there will be no columns in the result, we can also avoid COPY
   if (root_type.n_children() == 0) {
     // Could/should move the helper into the reader instead of repreparing
-    PqResultArrayReader reader(connection_->conn(), type_resolver_, query_);
-    reader.SetVendorName(connection_->VendorName());
-    reader.SetNumberOptions(number_options_);
-    RAISE_STATUS(error, reader.ToArrayStream(rows_affected, stream));
-    return ADBC_STATUS_OK;
+    return ExecuteWithoutCopy(stream, rows_affected, error);
   }
 
   struct ArrowError na_error;
   reader_->copy_reader_ = std::make_unique<PostgresCopyStreamReader>();
   CHECK_NA(INTERNAL, reader_->copy_reader_->Init(root_type), error);
-  CHECK_NA_DETAIL(INTERNAL,
-                  reader_->copy_reader_->InferOutputSchema(
-                      std::string(connection_->VendorName()), &na_error),
-                  &na_error, error);
+  CHECK_NA_DETAIL(
+      INTERNAL,
+      reader_->copy_reader_->InferOutputSchema(query_options_.infer_schema, &na_error),
+      &na_error, error);
 
-  CHECK_NA_DETAIL(INTERNAL, reader_->copy_reader_->InitFieldReaders(&na_error), &na_error,
-                  error);
+  CHECK_NA_DETAIL(
+      INTERNAL,
+      reader_->copy_reader_->InitFieldReaders(query_options_.convert, &na_error),
+      &na_error, error);
 
   // Execute the COPY query
   RAISE_STATUS(error, helper.ExecuteCopy());
@@ -704,12 +693,10 @@ AdbcStatusCode PostgresStatement::ExecuteSchema(struct ArrowSchema* schema,
 
   PostgresType output_type;
   RAISE_STATUS(error, helper.ResolveOutputTypes(*type_resolver_, &output_type));
-  output_type.SetNumberOptions(number_options_);
 
   nanoarrow::UniqueSchema tmp;
   ArrowSchemaInit(tmp.get());
-  CHECK_NA(INTERNAL,
-           output_type.SetSchema(tmp.get(), std::string(connection_->VendorName())),
+  CHECK_NA(INTERNAL, output_type.SetSchema(tmp.get(), query_options_.infer_schema),
            error);
 
   tmp.move(schema);
@@ -789,7 +776,7 @@ AdbcStatusCode PostgresStatement::ExecuteIngest(struct ArrowArrayStream* stream,
 AdbcStatusCode PostgresStatement::GetOption(const char* key, char* value, size_t* length,
                                             struct AdbcError* error) {
   std::string result;
-  if (auto found = number_options_.Find(key); found) {
+  if (auto found = query_options_.Find(key); found) {
     result = *found;
   } else if (std::strcmp(key, ADBC_INGEST_OPTION_TARGET_TABLE) == 0) {
     result = ingest_.target;
@@ -872,7 +859,8 @@ AdbcStatusCode PostgresStatement::GetParameterSchema(struct ArrowSchema* schema,
 
   ArrowSchemaInit(schema);
 
-  RAISE_NA(param_types.SetSchema(schema, std::string(connection_->VendorName())));
+  RAISE_NA(param_types.SetSchema(
+      schema, InferSchemaOptions{.vendor_name = std::string(connection_->VendorName())}));
 
   return ADBC_STATUS_OK;
 }
@@ -908,7 +896,7 @@ AdbcStatusCode PostgresStatement::SetSqlQuery(const char* query,
 
 AdbcStatusCode PostgresStatement::SetOption(const char* key, const char* value,
                                             struct AdbcError* error) {
-  if (auto status = number_options_.Set(key, value); status != ADBC_STATUS_NOT_FOUND) {
+  if (auto status = query_options_.Set(key, value); status != ADBC_STATUS_NOT_FOUND) {
     if (status != ADBC_STATUS_OK) {
       InternalAdbcSetError(error, "Invalid value for %s", key);
     }

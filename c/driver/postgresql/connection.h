@@ -30,6 +30,7 @@
 #include <libpq-fe.h>
 
 #include "postgres_type.h"
+#include "query_options.h"
 
 namespace adbcpq {
 class PostgresDatabase;
@@ -83,7 +84,7 @@ class PostgresConnection {
     return type_resolver_;
   }
   bool autocommit() const { return autocommit_; }
-  const NumberOptions& number_options() const { return number_options_; }
+  const QueryOptions& query_options() const { return query_options_; }
   bool use_copy() const { return use_copy_; }
   std::string_view VendorName();
   const std::array<int, 3>& VendorVersion();
@@ -104,7 +105,7 @@ class PostgresConnection {
 #endif
   bool autocommit_;
   bool use_copy_;
-  NumberOptions number_options_;
+  QueryOptions query_options_;
   std::vector<std::pair<std::string, std::string>> post_init_options_;
   // Signal cancellation so we can check it in between queries.
   // Otherwise, a cancel that arrived in between queries would mean

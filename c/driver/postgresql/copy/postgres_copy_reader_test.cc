@@ -34,9 +34,17 @@ class PostgresCopyStreamTester {
  public:
   ArrowErrorCode Init(const PostgresType& root_type, ArrowError* error = nullptr) {
     NANOARROW_RETURN_NOT_OK(reader_.Init(root_type));
-    NANOARROW_RETURN_NOT_OK(reader_.InferOutputSchema("PostgreSQL Tester", error));
-    NANOARROW_RETURN_NOT_OK(reader_.InitFieldReaders(error));
+    NANOARROW_RETURN_NOT_OK(reader_.InferOutputSchema(
+        InferSchemaOptions{.vendor_name = "PostgreSQL Tester"}, error));
+    NANOARROW_RETURN_NOT_OK(reader_.InitFieldReaders(ConvertOptions{}, error));
     return NANOARROW_OK;
+  }
+
+  ArrowErrorCode InitWithSchema(const PostgresType& root_type, ArrowSchema* schema,
+                                const ConvertOptions& options) {
+    NANOARROW_RETURN_NOT_OK(reader_.Init(root_type));
+    NANOARROW_RETURN_NOT_OK(reader_.SetOutputSchema(schema, nullptr));
+    return reader_.InitFieldReaders(options, nullptr);
   }
 
   ArrowErrorCode ReadAll(ArrowBufferView* data, ArrowError* error = nullptr) {
@@ -475,11 +483,14 @@ TEST(PostgresCopyUtilsTest, PostgresCopyReadNumericFloat64) {
   data.size_bytes = sizeof(kTestPgCopyNumeric);
   PostgresType input(PostgresTypeId::kRecord);
   input.AppendChild("col", PostgresType(PostgresTypeId::kNumeric));
-  NumberOptions options;
-  options.number_unbounded_type = NumberUnboundedType::kFloat64;
-  input.SetNumberOptions(options);
+  nanoarrow::UniqueSchema requested;
+  ArrowSchemaInit(requested.get());
+  ASSERT_EQ(ArrowSchemaSetTypeStruct(requested.get(), 1), NANOARROW_OK);
+  ASSERT_EQ(ArrowSchemaSetType(requested->children[0], NANOARROW_TYPE_DOUBLE),
+            NANOARROW_OK);
   PostgresCopyStreamTester tester;
-  ASSERT_EQ(tester.Init(input), NANOARROW_OK);
+  ASSERT_EQ(tester.InitWithSchema(input, requested.get(), ConvertOptions{}),
+            NANOARROW_OK);
   ASSERT_EQ(tester.ReadAll(&data), ENODATA);
   ASSERT_EQ(data.size_bytes, 0);
   nanoarrow::UniqueArray array;
@@ -500,19 +511,26 @@ TEST(PostgresCopyUtilsTest, PostgresCopyReadNumericFloat64) {
 
 TEST(PostgresCopyUtilsTest, PostgresCopyReadNumericDecimal) {
   for (int precision : {16, 76}) {
+    PostgresType input(PostgresTypeId::kRecord);
+    input.AppendChild("col", PostgresType(PostgresTypeId::kNumeric));
+    nanoarrow::UniqueSchema requested;
+    ArrowSchemaInit(requested.get());
+    ASSERT_EQ(ArrowSchemaSetTypeStruct(requested.get(), 1), NANOARROW_OK);
+    ASSERT_EQ(ArrowSchemaSetTypeDecimal(
+                  requested->children[0],
+                  precision == 16 ? NANOARROW_TYPE_DECIMAL128 : NANOARROW_TYPE_DECIMAL256,
+                  precision, 10),
+              NANOARROW_OK);
     for (auto behavior : {NumberNanBehavior::kError, NumberNanBehavior::kNull}) {
       ArrowBufferView data;
       data.data.as_uint8 = kTestPgCopyNumeric16_10;
       data.size_bytes = sizeof(kTestPgCopyNumeric16_10);
-      PostgresType input(PostgresTypeId::kRecord);
-      input.AppendChild("col", PostgresType(PostgresTypeId::kNumeric)
-                                   .WithTypeModifier(4 + (precision << 16) + 10));
-      NumberOptions options;
-      options.number_type = NumberType::kDecimal;
-      options.number_nan_behavior = behavior;
-      input.SetNumberOptions(options);
+      nanoarrow::UniqueSchema copy;
+      ASSERT_EQ(ArrowSchemaDeepCopy(requested.get(), copy.get()), NANOARROW_OK);
       PostgresCopyStreamTester tester;
-      ASSERT_EQ(tester.Init(input), NANOARROW_OK);
+      ASSERT_EQ(tester.InitWithSchema(input, copy.get(),
+                                      ConvertOptions{.number_nan_behavior = behavior}),
+                NANOARROW_OK);
       ArrowError error{};
       if (behavior == NumberNanBehavior::kError) {
         ASSERT_EQ(tester.ReadAll(&data, &error), EINVAL);
@@ -1296,10 +1314,13 @@ void CheckTemporalPayload(PostgresTypeId type_id, T value, U network_value,
   PostgresType type(type_id);
   nanoarrow::UniqueSchema schema;
   ArrowSchemaInit(schema.get());
-  ASSERT_EQ(type.SetSchema(schema.get(), "PostgreSQL Tester"), NANOARROW_OK);
+  ASSERT_EQ(type.SetSchema(schema.get(),
+                           InferSchemaOptions{.vendor_name = "PostgreSQL Tester"}),
+            NANOARROW_OK);
   ArrowError error{};
   std::unique_ptr<PostgresCopyFieldReader> reader;
-  ASSERT_EQ(MakeCopyFieldReader(type, schema.get(), &reader, &error), NANOARROW_OK)
+  ASSERT_EQ(MakeCopyFieldReader(type, schema.get(), ConvertOptions{}, &reader, &error),
+            NANOARROW_OK)
       << error.message;
   nanoarrow::UniqueArray array;
   ASSERT_NO_FATAL_FAILURE(InitReaderForTest(reader.get(), schema.get(), &array));

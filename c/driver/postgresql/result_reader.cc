@@ -33,28 +33,11 @@ namespace adbcpq {
 int PqResultArrayReader::GetSchema(struct ArrowSchema* out) {
   ResetErrors();
 
-  if (schema_->release == nullptr) {
-    Status status = Initialize(nullptr);
-    if (!status.ok()) {
-      status.ToAdbc(&error_);
-      return EINVAL;
-    }
-  }
-
   return ArrowSchemaDeepCopy(schema_.get(), out);
 }
 
 int PqResultArrayReader::GetNext(struct ArrowArray* out) {
   ResetErrors();
-
-  Status status;
-  if (schema_->release == nullptr) {
-    status = Initialize(nullptr);
-    if (!status.ok()) {
-      status.ToAdbc(&error_);
-      return EINVAL;
-    }
-  }
 
   // If don't already have a result, populate it by binding the next row
   // in the bind stream. If this is the first call to GetNext(), we have
@@ -68,7 +51,7 @@ int PqResultArrayReader::GetNext(struct ArrowArray* out) {
     }
 
     // Keep binding and executing until we have a result to return
-    status = BindNextAndExecute(nullptr);
+    Status status = BindNextAndExecute(nullptr);
     if (!status.ok()) {
       status.ToAdbc(&error_);
       return EIO;
@@ -139,7 +122,9 @@ const char* PqResultArrayReader::GetLastError() {
   }
 }
 
-Status PqResultArrayReader::Initialize(int64_t* rows_affected) {
+Status PqResultArrayReader::Initialize(const InferSchemaOptions& infer_schema,
+                                       const ConvertOptions& convert,
+                                       int64_t* rows_affected) {
   helper_.set_output_format(PqResultHelper::Format::kBinary);
   helper_.set_param_format(PqResultHelper::Format::kBinary);
 
@@ -193,25 +178,17 @@ Status PqResultArrayReader::Initialize(int64_t* rows_affected) {
     }
   }
 
-  // Build the schema for which we are about to build results
+  PostgresType root_type;
+  UNWRAP_STATUS(helper_.ResolveOutputTypes(*type_resolver_, &root_type));
   ArrowSchemaInit(schema_.get());
-  UNWRAP_NANOARROW(na_error_, Internal,
-                   ArrowSchemaSetTypeStruct(schema_.get(), helper_.NumColumns()));
+  UNWRAP_ERRNO(Internal, root_type.SetSchema(schema_.get(), infer_schema));
 
-  for (int i = 0; i < helper_.NumColumns(); i++) {
-    PostgresType child_type;
-    UNWRAP_ERRNO(Internal,
-                 type_resolver_->FindWithDefault(helper_.FieldType(i), &child_type));
-
-    child_type = child_type.WithFieldName(helper_.FieldName(i))
-                     .WithTypeModifier(helper_.FieldTypeModifier(i));
-    child_type.SetNumberOptions(number_options_);
-    UNWRAP_ERRNO(Internal, child_type.SetSchema(schema_->children[i], vendor_name_));
-
+  for (int64_t i = 0; i < root_type.n_children(); ++i) {
+    const auto& child_type = root_type.child(i);
     std::unique_ptr<PostgresCopyFieldReader> child_reader;
-    UNWRAP_NANOARROW(
-        na_error_, Internal,
-        MakeCopyFieldReader(child_type, schema_->children[i], &child_reader, &na_error_));
+    UNWRAP_NANOARROW(na_error_, Internal,
+                     MakeCopyFieldReader(child_type, schema_->children[i], convert,
+                                         &child_reader, &na_error_));
 
     child_reader->Init(child_type);
     UNWRAP_NANOARROW(na_error_, Internal, child_reader->InitSchema(schema_->children[i]));
@@ -222,7 +199,9 @@ Status PqResultArrayReader::Initialize(int64_t* rows_affected) {
   return Status::Ok();
 }
 
-Status PqResultArrayReader::ToArrayStream(int64_t* affected_rows,
+Status PqResultArrayReader::ToArrayStream(const InferSchemaOptions& infer_schema,
+                                          const ConvertOptions& convert,
+                                          int64_t* affected_rows,
                                           struct ArrowArrayStream* out) {
   if (out == nullptr) {
     // If there is no output requested, we still need to execute and
@@ -237,7 +216,7 @@ Status PqResultArrayReader::ToArrayStream(int64_t* affected_rows,
   // Otherwise, execute until we have a result to return. We need this to provide row
   // counts for DELETE and CREATE TABLE queries as well as to provide more informative
   // errors until this reader class is wired up to provide extended AdbcError information.
-  UNWRAP_STATUS(Initialize(affected_rows));
+  UNWRAP_STATUS(Initialize(infer_schema, convert, affected_rows));
 
   nanoarrow::ArrayStreamFactory<PqResultArrayReader>::InitArrayStream(
       new PqResultArrayReader(this), out);
