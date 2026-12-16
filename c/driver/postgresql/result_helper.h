@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -165,13 +166,6 @@ class PqResultHelper {
 
   int NumColumns() const { return PQnfields(result_); }
 
-  const char* FieldName(int column_number) const {
-    return PQfname(result_, column_number);
-  }
-  Oid FieldType(int column_number) const { return PQftype(result_, column_number); }
-  int FieldTypeModifier(int column_number) const {
-    return PQfmod(result_, column_number);
-  }
   PqResultRow Row(int i) const { return PqResultRow(result_, i); }
 
   class iterator {

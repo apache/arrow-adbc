@@ -29,6 +29,7 @@
 #include "copy/reader.h"
 #include "driver/common/utils.h"
 #include "postgres_type.h"
+#include "query_options.h"
 
 #define ADBC_POSTGRESQL_OPTION_BATCH_SIZE_HINT_BYTES \
   "adbc.postgresql.batch_size_hint_bytes"
@@ -151,8 +152,8 @@ class PostgresStatement {
       struct AdbcError* error);
   AdbcStatusCode ExecuteIngest(struct ArrowArrayStream* stream, int64_t* rows_affected,
                                struct AdbcError* error);
-  AdbcStatusCode ExecuteBind(struct ArrowArrayStream* stream, int64_t* rows_affected,
-                             struct AdbcError* error);
+  AdbcStatusCode ExecuteWithoutCopy(struct ArrowArrayStream* stream,
+                                    int64_t* rows_affected, struct AdbcError* error);
 
   bool use_copy() const { return use_copy_; }
 
@@ -175,6 +176,7 @@ class PostgresStatement {
 
   // Options
   bool use_copy_;
+  QueryOptions query_options_;
   bool disable_decimal_fast_path_;
 
   struct {

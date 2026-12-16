@@ -29,6 +29,32 @@
 
 namespace adbcpq {
 
+TEST(PostgresTypeTest, NumericArrayInference) {
+  // NUMERIC(39, 2)[] requires decimal256 because decimal128 stops at 38 digits.
+  constexpr int32_t kPrecision = 39;
+  constexpr int32_t kScale = 2;
+  // PostgreSQL packs precision into the high 16 bits and scale into the low
+  // 11 bits, then adds the four-byte varlena header size (VARHDRSZ).
+  constexpr int32_t kNumericTypmod = ((kPrecision << 16) | kScale) + 4;
+  const auto type =
+      PostgresType(PostgresTypeId::kNumeric).Array().WithTypeModifier(kNumericTypmod);
+  const struct {
+    NumberType mode;
+    const char* format;
+  } cases[] = {{NumberType::kDecimal, "d:39,2,256"},
+               {NumberType::kFloat64, "g"},
+               {NumberType::kString, "u"}};
+  for (const auto& [mode, format] : cases) {
+    InferSchemaOptions options;
+    options.number_type = mode;
+    nanoarrow::UniqueSchema schema;
+    ArrowSchemaInit(schema.get());
+    ASSERT_EQ(type.SetSchema(schema.get(), options), NANOARROW_OK);
+    ASSERT_EQ(schema->n_children, 1);
+    EXPECT_STREQ(schema->children[0]->format, format);
+  }
+}
+
 TEST(PostgresTypeTest, NumericTypeModifier) {
   for (const int32_t typmod : {-1, 1900557, 329729, 131080}) {
     SCOPED_TRACE(typmod);

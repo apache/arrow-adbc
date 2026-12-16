@@ -33,14 +33,6 @@
 #include "../postgres_util.h"
 #include "copy_common.h"
 
-#if defined(__SIZEOF_INT128__)
-__extension__ using UInt128 = unsigned __int128;
-#else
-#include "vendor/boost/int128.hpp"
-
-using UInt128 = boost::int128::uint128;
-#endif
-
 namespace adbcpq {
 
 // The maximum value in seconds that can be converted into microseconds

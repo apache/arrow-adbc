@@ -21,11 +21,14 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include <nanoarrow/nanoarrow.hpp>
+
+#include "type_options.h"
 
 namespace adbcpq {
 
@@ -169,7 +172,14 @@ class PostgresType {
 
   PostgresType WithTypeModifier(int32_t typmod) const {
     PostgresType out(*this);
-    out.typmod_ = typmod;
+    if (out.type_id_ == PostgresTypeId::kArray) {
+      // For arrays, PostgreSQL's typmod applies to the element type.
+      if (!out.children_.empty()) {
+        out.children_[0].typmod_ = typmod;
+      }
+    } else {
+      out.typmod_ = typmod;
+    }
     return out;
   }
 
@@ -221,7 +231,7 @@ class PostgresType {
   // metadata ADBC:postgresql:typname. These types can be represented as their
   // binary COPY representation in the output.
   ArrowErrorCode SetSchema(ArrowSchema* schema,
-                           const std::string& vendor_name = "PostgreSQL") const {
+                           const InferSchemaOptions& options = {}) const {
     switch (type_id_) {
       // ---- Primitive types --------------------
       case PostgresTypeId::kBool:
@@ -250,11 +260,28 @@ class PostgresType {
         break;
 
       // ---- Numeric/Decimal-------------------
-      case PostgresTypeId::kNumeric:
-        NANOARROW_RETURN_NOT_OK(ArrowSchemaSetType(schema, NANOARROW_TYPE_STRING));
-        NANOARROW_RETURN_NOT_OK(AddPostgresTypeMetadata(schema, vendor_name));
-
+      case PostgresTypeId::kNumeric: {
+        int modifier = typmod_.value_or(-1);
+        int precision = modifier >= 4 ? (modifier - 4) >> 16 : 0;
+        switch (options.ResolveNumberType(precision)) {
+          case NumberType::kDecimal: {
+            const int scale = ((((modifier - 4) & 2047) ^ 1024) - 1024);
+            NANOARROW_RETURN_NOT_OK(ArrowSchemaSetTypeDecimal(
+                schema,
+                precision <= 38 ? NANOARROW_TYPE_DECIMAL128 : NANOARROW_TYPE_DECIMAL256,
+                precision, scale));
+            break;
+          }
+          case NumberType::kFloat64:
+            NANOARROW_RETURN_NOT_OK(ArrowSchemaSetType(schema, NANOARROW_TYPE_DOUBLE));
+            break;
+          case NumberType::kString:
+            NANOARROW_RETURN_NOT_OK(ArrowSchemaSetType(schema, NANOARROW_TYPE_STRING));
+            NANOARROW_RETURN_NOT_OK(AddPostgresTypeMetadata(schema, options.vendor_name));
+            break;
+        }
         break;
+      }
 
       // ---- Binary/string --------------------
       case PostgresTypeId::kChar:
@@ -333,14 +360,13 @@ class PostgresType {
       case PostgresTypeId::kRecord:
         NANOARROW_RETURN_NOT_OK(ArrowSchemaSetTypeStruct(schema, n_children()));
         for (int64_t i = 0; i < n_children(); i++) {
-          NANOARROW_RETURN_NOT_OK(
-              children_[i].SetSchema(schema->children[i], vendor_name));
+          NANOARROW_RETURN_NOT_OK(children_[i].SetSchema(schema->children[i], options));
         }
         break;
 
       case PostgresTypeId::kArray:
         NANOARROW_RETURN_NOT_OK(ArrowSchemaSetType(schema, NANOARROW_TYPE_LIST));
-        NANOARROW_RETURN_NOT_OK(children_[0].SetSchema(schema->children[0], vendor_name));
+        NANOARROW_RETURN_NOT_OK(children_[0].SetSchema(schema->children[0], options));
         break;
 
       case PostgresTypeId::kInt2vector:
@@ -357,7 +383,7 @@ class PostgresType {
         // can still return the bytes postgres gives us and attach the type name as
         // metadata
         NANOARROW_RETURN_NOT_OK(ArrowSchemaSetType(schema, NANOARROW_TYPE_BINARY));
-        NANOARROW_RETURN_NOT_OK(AddPostgresTypeMetadata(schema, vendor_name));
+        NANOARROW_RETURN_NOT_OK(AddPostgresTypeMetadata(schema, options.vendor_name));
         break;
     }
 
