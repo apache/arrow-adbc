@@ -382,31 +382,21 @@ struct ADBC_EXPORT AdbcErrorDetail {
 
 /// \brief The metadata component of structured error details.
 ///
-/// Drivers may expose strongly-typed error details as a Parquet Variant using
-/// the existing AdbcErrorGetDetailCount and AdbcErrorGetDetail APIs.  The
-/// ADBC_ERROR_DETAILS_METADATA and ADBC_ERROR_DETAILS_VALUE keys must occur
-/// together, at most once each.  Their binary values contain, respectively,
-/// the metadata and value components of an unshredded Variant, as specified
-/// by https://github.com/apache/parquet-format/blob/master/VariantEncoding.md.
-/// The Variant must contain an object whose field names are the detail keys.
-/// Field names and their meanings are driver-defined unless standardized by
-/// ADBC.  Clients must ignore unrecognized fields.
+/// Drivers may expose formatted error details as a JSON object using the
+/// existing AdbcErrorGetDetail API.  The ADBC_ERROR_DETAILS_JSON key should
+/// return all the individual details of the error, formatted as a UTF-8
+/// encoded JSON object. Field names and their meanings are driver-defined
+/// unless standardized by ADBC.  Clients must ignore unrecognized fields.
 ///
-/// The components have the same ownership and lifetime as other
-/// AdbcErrorDetail values.  Clients must not interpret a missing component or
-/// an invalid encoding as an empty object.  Drivers may also expose legacy
-/// detail keys; where information is duplicated, the values should agree.
+/// JSON details have the same ownership and lifetime as other AdbcErrorDetail
+/// values.  Drivers may also expose legacy detail keys; where information is
+/// duplicated, the values should agree.
 ///
 /// This convention does not change the error detail API or deprecate other
 /// detail keys, and can be used with ADBC API revision 1.1.0.
 ///
 /// \since ADBC API revision 1.2.0
-#define ADBC_ERROR_DETAILS_METADATA "adbc.error_details.metadata"
-
-/// \brief The value component of structured error details.
-/// \see ADBC_ERROR_DETAILS_METADATA
-/// \since ADBC API revision 1.2.0
-#define ADBC_ERROR_DETAILS_VALUE "adbc.error_details.value"
+#define ADBC_ERROR_DETAILS_METADATA "adbc.error_details.json"
 
 /// \brief Get the vendor code for an error (since the vendor code field was
 ///   repurposed), or 0 if not available/not set.
@@ -711,14 +701,14 @@ const struct AdbcError* AdbcErrorFromArrayStream(struct ArrowArrayStream* stream
 /// \see ADBC_ERROR_VENDOR_CODE_PRIVATE_DATA
 #define ADBC_INFO_FEATURE_ERROR_METADATA 250
 
-/// \brief Whether the driver supports getting rich error metadata as a variant (type: bool).
+/// \brief Whether the driver supports getting rich error metadata as JSON (type: bool).
 /// \since ADBC API revision 1.2.0
 /// \see AdbcConnectionGetInfo
 /// \see AdbcErrorGetDetailCount
 /// \see AdbcErrorGetDetail
 /// \see AdbcErrorFromArrayStream
 /// \see ADBC_ERROR_VENDOR_CODE_PRIVATE_DATA
-#define ADBC_INFO_FEATURE_RICH_ERROR_METADATA 251
+#define ADBC_INFO_FEATURE_JSON_ERROR_METADATA 251
 
 /// \brief Whether the driver can make callbacks through a warnings handler (type: bool).
 /// \since ADBC API revision 1.2.0
@@ -1398,51 +1388,33 @@ typedef void (*AdbcWarningHandler)(const struct AdbcError* warning, void* user_d
 /// The driver must provide enough detail to identify the credential being
 /// requested and the accepted response fields and types.  This may include
 /// an audience, resource, or scope.  Drivers should use
-/// ADBC_ERROR_DETAILS_METADATA and ADBC_ERROR_DETAILS_VALUE for typed details
-/// and must document their request and response conventions.
-///
-/// The driver initializes schema and credentials to zero and error with
-/// ADBC_ERROR_INIT before calling the handler.  On success, the handler must
-/// populate schema and credentials with a valid Arrow C Data Interface
-/// record batch containing exactly one row.  Field names identify credential
-/// parameters; their types and nullability follow the driver's documented
-/// response convention.  Both outputs must have non-NULL release callbacks.
-/// The driver must validate the response before applying it, and must apply
-/// all returned credential parameters together.
-///
-/// Ownership of all populated outputs transfers to the driver on return,
-/// regardless of the status.  The driver must release each populated output
-/// exactly once, including on failure.  Outputs must remain valid independently
-/// of source_error and of the callback's stack frame.
+/// ADBC_ERROR_DETAILS_JSON for typed details and must document their request
+/// and response conventions.
 ///
 /// The handler may block to acquire credentials.  It may be called from any
 /// thread, but the driver must serialize invocations for a given connection.
 /// Calls for different connections may occur concurrently.  The driver must
 /// not hold locks needed by the handler to inspect source_error.  The handler
-/// must not call other ADBC functions except to inspect source_error and its
-/// details; in particular, it must not set options on the connection or change
-/// the registered handler.  Exceptions must not escape across the C ABI.
+/// updates credentials by calling AdbcConnectionSetOption as needed. It must
+/// not call other ADBC functions except to inspect source_error and its
+/// details.
 ///
 /// \param[in] source_error The authentication failure and credential context.
 ///   Must not be NULL.
-/// \param[out] schema The schema of the updated credential parameters.
-/// \param[out] credentials The updated credential parameters.
+/// \param[out] connection The connection for which the callback is happening.
 /// \param[in] user_data The pointer supplied when registering the handler.
 /// \param[out] error Optional details of a credential acquisition failure.
 ///   The pointer is non-NULL; populating it is optional.
-/// \return ADBC_STATUS_OK if credentials were acquired.  schema and credentials
-///   must be populated, and error must remain unset.
+/// \return ADBC_STATUS_OK if credentials were acquired.
 /// \return ADBC_STATUS_NOT_IMPLEMENTED if the handler declines the request.
-///   All outputs must remain unset; the driver reports the original failure.
 /// \return Any other error status if credential acquisition failed.  The driver
 ///   must stop retrying and report this status, using error if populated or the
 ///   original error otherwise.  ADBC_STATUS_CANCELLED means acquisition was
 ///   cancelled, not that the handler declined the request.
 /// \since ADBC API revision 1.2.0
 typedef AdbcStatusCode (*AdbcCredentialHandler)(const struct AdbcError* source_error,
-                                               struct ArrowSchema* schema,
-                                               struct ArrowArray* credentials,
-                                               void* user_data, struct AdbcError* error);
+                                                struct AdbcConnection* connection,
+                                                void* user_data, struct AdbcError* error);
 
 /// \defgroup adbc-driver Driver Initialization
 ///
