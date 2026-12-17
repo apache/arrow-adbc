@@ -121,6 +121,49 @@ func (suite *SQLDriverFlightSQLSuite) TestQuery() {
 	}
 }
 
+// Regression test for apache/arrow-adbc#3249: database/sql Query/QueryRow with
+// parameters calls Statement.Bind and ExecuteQuery without calling Prepare.
+func (suite *SQLDriverFlightSQLSuite) TestParameterizedQueryAndExec() {
+	db, err := sql.Open("flightsql", suite.dsn())
+	suite.Require().NoError(err)
+	defer validation.CheckedClose(suite.T(), db)
+
+	_, err = db.Exec("CREATE TABLE IF NOT EXISTS t_params (a INTEGER, v TEXT)")
+	suite.Require().NoError(err)
+	_, err = db.Exec("DELETE FROM t_params")
+	suite.Require().NoError(err)
+
+	result, err := db.Exec("INSERT INTO t_params (a, v) VALUES (?, ?)", 1, "alpha")
+	suite.Require().NoError(err)
+	n, err := result.RowsAffected()
+	suite.Require().NoError(err)
+	suite.EqualValues(1, n)
+
+	result, err = db.Exec("INSERT INTO t_params (a, v) VALUES (?, ?)", 2, "bravo")
+	suite.Require().NoError(err)
+	n, err = result.RowsAffected()
+	suite.Require().NoError(err)
+	suite.EqualValues(1, n)
+
+	rows, err := db.Query("SELECT a, v FROM t_params WHERE a = ?", 1)
+	suite.Require().NoError(err)
+	defer validation.CheckedClose(suite.T(), rows)
+
+	suite.Require().True(rows.Next())
+	var a int
+	var v string
+	suite.Require().NoError(rows.Scan(&a, &v))
+	suite.Equal(1, a)
+	suite.Equal("alpha", v)
+	suite.False(rows.Next())
+	suite.Require().NoError(rows.Err())
+
+	var got string
+	err = db.QueryRow("SELECT v FROM t_params WHERE a = ? AND v = ?", 2, "bravo").Scan(&got)
+	suite.Require().NoError(err)
+	suite.Equal("bravo", got)
+}
+
 func TestSQLDriverFlightSQL(t *testing.T) {
 	suite.Run(t, new(SQLDriverFlightSQLSuite))
 }
