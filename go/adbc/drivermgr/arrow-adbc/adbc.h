@@ -380,6 +380,24 @@ struct ADBC_EXPORT AdbcErrorDetail {
   size_t value_length;
 };
 
+/// \brief The metadata component of structured error details.
+///
+/// Drivers may expose formatted error details as a JSON object using the
+/// existing AdbcErrorGetDetail API.  The ADBC_ERROR_DETAILS_JSON key should
+/// return all the individual details of the error, formatted as a UTF-8
+/// encoded JSON object. Field names and their meanings are driver-defined
+/// unless standardized by ADBC.  Clients must ignore unrecognized fields.
+///
+/// JSON details have the same ownership and lifetime as other AdbcErrorDetail
+/// values.  Drivers may also expose legacy detail keys; where information is
+/// duplicated, the values should agree.
+///
+/// This convention does not change the error detail API or deprecate other
+/// detail keys, and can be used with ADBC API revision 1.1.0.
+///
+/// \since ADBC API revision 1.2.0
+#define ADBC_ERROR_DETAILS_METADATA "adbc.error_details.json"
+
 /// \brief Get the vendor code for an error (since the vendor code field was
 ///   repurposed), or 0 if not available/not set.
 ///
@@ -682,6 +700,25 @@ const struct AdbcError* AdbcErrorFromArrayStream(struct ArrowArrayStream* stream
 /// \see AdbcErrorFromArrayStream
 /// \see ADBC_ERROR_VENDOR_CODE_PRIVATE_DATA
 #define ADBC_INFO_FEATURE_ERROR_METADATA 250
+
+/// \brief Whether the driver supports getting rich error metadata as JSON (type: bool).
+/// \since ADBC API revision 1.2.0
+/// \see AdbcConnectionGetInfo
+/// \see AdbcErrorGetDetailCount
+/// \see AdbcErrorGetDetail
+/// \see AdbcErrorFromArrayStream
+/// \see ADBC_ERROR_VENDOR_CODE_PRIVATE_DATA
+#define ADBC_INFO_FEATURE_JSON_ERROR_METADATA 251
+
+/// \brief Whether the driver can make callbacks through a warnings handler (type: bool).
+/// \since ADBC API revision 1.2.0
+/// \see AdbcConnectionSetWarningHandler
+#define ADBC_INFO_FEATURE_WARNING_CALLBACK 252
+
+/// \brief Whether the driver can make callbacks through a credential handler (type: bool).
+/// \since ADBC API revision 1.2.0
+/// \see AdbcConnectionSetCredentialHandler
+#define ADBC_INFO_FEATURE_CREDENTIAL_CALLBACK 253
 
 /// \defgroup adbc-catalog-metadata ADBC Catalog Metadata Constants
 /// Constants for catalog metadata.
@@ -1342,6 +1379,43 @@ AdbcStatusCode AdbcMultiResultSetNextPartitions(struct AdbcMultiResultSet* resul
 /// \param[in] user_data The user_data pointer.
 typedef void (*AdbcWarningHandler)(const struct AdbcError* warning, void* user_data);
 
+/// \brief Supply updated credentials after an authentication failure.
+///
+/// The driver may invoke this handler when an operation, including fetching
+/// an existing result stream, fails because credentials may have expired.
+/// The source error and its details are borrowed, read-only inputs, valid
+/// only for the duration of the call.  The handler must not release them.
+/// The driver must provide enough detail to identify the credential being
+/// requested and the accepted response fields and types.  This may include
+/// an audience, resource, or scope.  Drivers should use
+/// ADBC_ERROR_DETAILS_JSON for typed details and must document their request
+/// and response conventions.
+///
+/// The handler may block to acquire credentials.  It may be called from any
+/// thread, but the driver must serialize invocations for a given connection.
+/// Calls for different connections may occur concurrently.  The driver must
+/// not hold locks needed by the handler to inspect source_error.  The handler
+/// updates credentials by calling AdbcConnectionSetOption as needed. It must
+/// not call other ADBC functions except to inspect source_error and its
+/// details.
+///
+/// \param[in] source_error The authentication failure and credential context.
+///   Must not be NULL.
+/// \param[out] connection The connection for which the callback is happening.
+/// \param[in] user_data The pointer supplied when registering the handler.
+/// \param[out] error Optional details of a credential acquisition failure.
+///   The pointer is non-NULL; populating it is optional.
+/// \return ADBC_STATUS_OK if credentials were acquired.
+/// \return ADBC_STATUS_NOT_IMPLEMENTED if the handler declines the request.
+/// \return Any other error status if credential acquisition failed.  The driver
+///   must stop retrying and report this status, using error if populated or the
+///   original error otherwise.  ADBC_STATUS_CANCELLED means acquisition was
+///   cancelled, not that the handler declined the request.
+/// \since ADBC API revision 1.2.0
+typedef AdbcStatusCode (*AdbcCredentialHandler)(const struct AdbcError* source_error,
+                                                struct AdbcConnection* connection,
+                                                void* user_data, struct AdbcError* error);
+
 /// \defgroup adbc-driver Driver Initialization
 ///
 /// These functions are intended to help support integration between a
@@ -1532,6 +1606,10 @@ struct ADBC_EXPORT AdbcDriver {
 
   AdbcStatusCode (*StatementRequestSchema)(struct AdbcStatement*, struct ArrowSchema*,
                                            struct AdbcError*);
+
+  AdbcStatusCode (*ConnectionSetCredentialHandler)(struct AdbcConnection*,
+                                                   AdbcCredentialHandler, void*,
+                                                   struct AdbcError*);
 
   /// @}
 };
@@ -1974,6 +2052,43 @@ ADBC_EXPORT
 AdbcStatusCode AdbcConnectionSetWarningHandler(struct AdbcConnection* connection,
                                                AdbcWarningHandler handler,
                                                void* user_data, struct AdbcError* error);
+
+/// \brief Set a handler for acquiring updated credentials.
+///
+/// May be set before or after AdbcConnectionInit.  This is optional support
+/// for application-managed credentials; drivers may also refresh credentials
+/// themselves.  No handler is registered by default.
+///
+/// After a successful callback, the driver may retry the failed request only
+/// when doing so is safe.  It must not replay a potentially executed statement
+/// or duplicate or omit rows in a result stream.  It must not repeatedly invoke
+/// the handler if the replacement credentials are rejected: at most one
+/// callback and retry are permitted for a single failed request.  A later
+/// request may independently require another credential refresh.
+///
+/// Invalid callback output must fail the operation with
+/// ADBC_STATUS_INVALID_DATA rather than retrying with partial credentials.
+/// Without a handler, or when it declines, the original failure is reported.
+///
+/// Registration, replacement, and removal follow the normal connection
+/// concurrency rules.  On successful replacement or removal, no invocations
+/// of the previous handler remain in progress or may subsequently begin.
+/// Releasing the connection must also wait for all handler invocations to
+/// complete.  Failed registration leaves the previous handler unchanged.
+///
+/// \param[in] connection The connection.
+/// \param[in] handler The credential handler; NULL removes the handler.
+/// \param[in] user_data A pointer passed to the handler.  Must remain valid
+///   until the handler is successfully replaced or removed, or the connection
+///   is released.
+/// \param[out] error An optional location to return an error message.
+/// \return ADBC_STATUS_NOT_IMPLEMENTED if credential handlers are not supported.
+/// \since ADBC API revision 1.2.0
+ADBC_EXPORT
+AdbcStatusCode AdbcConnectionSetCredentialHandler(struct AdbcConnection* connection,
+                                                  AdbcCredentialHandler handler,
+                                                  void* user_data,
+                                                  struct AdbcError* error);
 
 /// \brief Cancel the in-progress operation on a connection.
 ///
