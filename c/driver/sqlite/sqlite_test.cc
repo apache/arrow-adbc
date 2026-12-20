@@ -1036,14 +1036,13 @@ TEST_F(SqliteReaderTest, InferFloatToStringPreservesPrecision) {
   ASSERT_EQ(NANOARROW_TYPE_STRING, reader.fields[0].type);
   ASSERT_EQ(NANOARROW_TYPE_STRING, reader.fields[1].type);
   ASSERT_NO_FATAL_FAILURE(reader.Next());
-  ASSERT_NO_FATAL_FAILURE(
-      CompareArray<std::string>(reader.array_view->children[0],
-                                {"123456789.123", "3.1415926535897931", "0.10000000000000002",
-                                 "end", "42", std::nullopt, "original text"}));
-  ASSERT_NO_FATAL_FAILURE(
-      CompareArray<std::string>(reader.array_view->children[1],
-                                {"start", "123456789.123", "3.1415926535897931",
-                                 "0.10000000000000002", std::nullopt, "7", ""}));
+  ASSERT_NO_FATAL_FAILURE(CompareArray<std::string>(
+      reader.array_view->children[0],
+      {"123456789.123", "3.1415926535897931", "0.10000000000000002", "end", "42",
+       std::nullopt, "original text"}));
+  ASSERT_NO_FATAL_FAILURE(CompareArray<std::string>(
+      reader.array_view->children[1], {"start", "123456789.123", "3.1415926535897931",
+                                       "0.10000000000000002", std::nullopt, "7", ""}));
 }
 
 TEST_F(SqliteReaderTest, InferFloatToStringUsesDotDecimalInCommaLocale) {
