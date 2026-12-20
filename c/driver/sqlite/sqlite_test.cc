@@ -1036,26 +1036,14 @@ TEST_F(SqliteReaderTest, InferFloatToStringPreservesPrecision) {
   ASSERT_EQ(NANOARROW_TYPE_STRING, reader.fields[0].type);
   ASSERT_EQ(NANOARROW_TYPE_STRING, reader.fields[1].type);
   ASSERT_NO_FATAL_FAILURE(reader.Next());
-  auto expect_strings = [](ArrowArrayView* actual,
-                           const std::vector<std::optional<std::string>>& expected) {
-    ASSERT_EQ(actual->length, static_cast<int64_t>(expected.size()));
-    for (int64_t i = 0; i < actual->length; i++) {
-      if (!expected[i].has_value()) {
-        EXPECT_TRUE(ArrowArrayViewIsNull(actual, i));
-        continue;
-      }
-      ASSERT_FALSE(ArrowArrayViewIsNull(actual, i));
-      const ArrowStringView value = ArrowArrayViewGetStringUnsafe(actual, i);
-      EXPECT_EQ(std::string(value.data, value.size_bytes), expected[i].value());
-    }
-  };
   ASSERT_NO_FATAL_FAILURE(
-      expect_strings(reader.array_view->children[0],
-                     {"123456789.123", "3.1415926535897931", "0.10000000000000002", "end",
-                      "42", std::nullopt, "original text"}));
-  ASSERT_NO_FATAL_FAILURE(expect_strings(reader.array_view->children[1],
-                                         {"start", "123456789.123", "3.1415926535897931",
-                                          "0.10000000000000002", std::nullopt, "7", ""}));
+      CompareArray<std::string>(reader.array_view->children[0],
+                                {"123456789.123", "3.1415926535897931", "0.10000000000000002",
+                                 "end", "42", std::nullopt, "original text"}));
+  ASSERT_NO_FATAL_FAILURE(
+      CompareArray<std::string>(reader.array_view->children[1],
+                                {"start", "123456789.123", "3.1415926535897931",
+                                 "0.10000000000000002", std::nullopt, "7", ""}));
 }
 
 TEST_F(SqliteReaderTest, InferFloatToStringUsesDotDecimalInCommaLocale) {
