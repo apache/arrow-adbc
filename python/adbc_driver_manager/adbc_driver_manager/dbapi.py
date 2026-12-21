@@ -263,7 +263,8 @@ def connect(
     autocommit
         Whether to enable autocommit.  For compliance with DB-API,
         this is disabled by default.  A warning will be emitted if it
-        cannot be disabled.
+        cannot be disabled.  This takes precedence over the
+        ``adbc.connection.autocommit`` option in ``conn_kwargs``.
     """
     db = None
     conn = None
@@ -382,6 +383,12 @@ class Connection(_Closeable):
         self._cursors: "weakref.WeakSet[Cursor]" = weakref.WeakSet()
 
         if autocommit:
+            try:
+                self._conn.set_autocommit(True)
+            except _lib.NotSupportedError:
+                # Autocommit is the default state, so a driver that does
+                # not support toggling it is assumed to have it enabled.
+                pass
             self._autocommit = True
             self._commit_supported = False
         else:

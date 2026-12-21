@@ -23,6 +23,7 @@ import pyarrow.dataset
 import pytest
 from pandas.testing import assert_frame_equal
 
+import adbc_driver_manager
 from adbc_driver_manager import dbapi
 
 
@@ -108,6 +109,21 @@ def test_clone_autocommit(tmp_path: pathlib.Path) -> None:
         with conn.cursor() as cur:
             cur.execute("SELECT * FROM temporary")
             assert cur.fetchall() == [(1,)]
+
+
+@pytest.mark.sqlite
+def test_autocommit_true_is_applied(tmp_path: pathlib.Path) -> None:
+    # autocommit=True must be applied to the driver, not just assumed,
+    # so it wins over a connection that had autocommit disabled.
+    db = adbc_driver_manager.AdbcDatabase(
+        driver="adbc_driver_sqlite", uri=(tmp_path / "test.db").as_uri()
+    )
+    raw = adbc_driver_manager.AdbcConnection(db)
+    raw.set_autocommit(False)
+    assert raw.get_option("adbc.connection.autocommit") == "false"
+
+    with dbapi.Connection(db, raw, autocommit=True) as conn:
+        assert conn.adbc_connection.get_option("adbc.connection.autocommit") == "true"
 
 
 @pytest.mark.sqlite
