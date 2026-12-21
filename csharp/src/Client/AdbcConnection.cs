@@ -33,6 +33,7 @@ namespace Apache.Arrow.Adbc.Client
     public sealed class AdbcConnection : DbConnection
     {
         private AdbcDatabase? adbcDatabase;
+        private bool ownsDatabase;
         private Adbc.AdbcConnection? adbcConnectionInternal;
         private TimeoutValue? connectionTimeoutValue;
 
@@ -177,8 +178,10 @@ namespace Apache.Arrow.Adbc.Client
 
         protected override void Dispose(bool disposing)
         {
-            this.adbcConnectionInternal?.Dispose();
-            this.adbcConnectionInternal = null;
+            if (disposing)
+            {
+                CloseInternal();
+            }
 
             base.Dispose(disposing);
         }
@@ -197,18 +200,58 @@ namespace Apache.Arrow.Adbc.Client
                     throw new InvalidOperationException("The ADBC driver is not specified");
                 }
 
-                this.adbcDatabase = this.AdbcDriver.Open(this.adbcConnectionParameters);
-                this.adbcConnectionInternal = this.adbcDatabase.Connect(this.adbcConnectionOptions);
+                AdbcDatabase database = this.AdbcDriver.Open(this.adbcConnectionParameters);
+                try
+                {
+                    this.adbcConnectionInternal = database.Connect(this.adbcConnectionOptions);
+                    this.adbcDatabase = database;
+                    this.ownsDatabase = true;
+                }
+                catch
+                {
+                    database.Dispose();
+                    throw;
+                }
             }
         }
 
         public override void Close()
         {
-            if (this.currentTransaction != null)
+            CloseInternal();
+        }
+
+        private void CloseInternal()
+        {
+            Adbc.AdbcConnection? connection = this.adbcConnectionInternal;
+            AdbcDatabase? database = this.adbcDatabase;
+            bool disposeDatabase = this.ownsDatabase;
+
+            try
             {
-                this.currentTransaction.Rollback();
+                if (this.currentTransaction != null)
+                {
+                    this.currentTransaction.Rollback();
+                }
             }
-            this.Dispose();
+            finally
+            {
+                this.currentTransaction = null;
+                this.adbcConnectionInternal = null;
+                this.adbcDatabase = null;
+                this.ownsDatabase = false;
+
+                try
+                {
+                    connection?.Dispose();
+                }
+                finally
+                {
+                    if (disposeDatabase)
+                    {
+                        database?.Dispose();
+                    }
+                }
+            }
         }
 
         public override ConnectionState State
