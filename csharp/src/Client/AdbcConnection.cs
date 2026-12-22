@@ -209,7 +209,15 @@ namespace Apache.Arrow.Adbc.Client
                 }
                 catch
                 {
-                    database.Dispose();
+                    try
+                    {
+                        database.Dispose();
+                    }
+                    catch
+                    {
+                        // Preserve the original connection failure if cleanup also throws.
+                    }
+
                     throw;
                 }
             }

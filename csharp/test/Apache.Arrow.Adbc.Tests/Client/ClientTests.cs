@@ -546,6 +546,29 @@ namespace Apache.Arrow.Adbc.Tests.Client
         }
 
         [Fact]
+        public void OpenPreservesConnectExceptionWhenDatabaseDisposeThrows()
+        {
+            Mock<AdbcDatabase> mockDatabase = new Mock<AdbcDatabase>();
+            mockDatabase.Setup(x => x.Connect(It.IsAny<IReadOnlyDictionary<string, string>?>()))
+                .Throws(new AdbcException("connect failed", AdbcStatusCode.Unauthenticated));
+            mockDatabase.Setup(x => x.Dispose())
+                .Throws(new AdbcException("dispose failed", AdbcStatusCode.InternalError));
+
+            Mock<AdbcDriver> mockDriver = new Mock<AdbcDriver>();
+            mockDriver.Setup(x => x.Open(It.IsAny<IReadOnlyDictionary<string, string>>())).Returns(mockDatabase.Object);
+
+            Dictionary<string, string> parameters = new Dictionary<string, string> { ["uri"] = "test" };
+            using AdbcClient.AdbcConnection connection = new AdbcClient.AdbcConnection(mockDriver.Object, parameters, new Dictionary<string, string>());
+
+            AdbcException exception = Assert.Throws<AdbcException>(() => connection.Open());
+            Assert.Equal("connect failed", exception.Message);
+            Assert.Equal(AdbcStatusCode.Unauthenticated, exception.Status);
+            Assert.Equal(ConnectionState.Closed, connection.State);
+            mockDatabase.Verify(x => x.Dispose(), Times.Once);
+            mockDriver.Verify(x => x.Dispose(), Times.Never);
+        }
+
+        [Fact]
         public void DisposeDisposesDatabaseWhenConnectionDisposeThrows()
         {
             Mock<Adbc.AdbcConnection> mockConnection = new Mock<Adbc.AdbcConnection>();
