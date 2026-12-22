@@ -54,7 +54,7 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "${{ env.GO_VERSION }}"
-      - uses: r-lib/actions/setup-r@f9a764fea8d5c63df6ef9a5c7795bf7deb5d7e05  # v2.14.0
+      - uses: r-lib/actions/setup-r@1e03434f9fdf4224c0fdecbfa86c12cc9505979a  # v2.14.1
         with:
           r-version: release
           use-public-rspm: true
@@ -79,7 +79,7 @@ jobs:
         env:
           INPUTS_PKG: ${{ inputs.pkg }}
 
-      - uses: r-lib/actions/setup-r-dependencies@f9a764fea8d5c63df6ef9a5c7795bf7deb5d7e05
+      - uses: r-lib/actions/setup-r-dependencies@1e03434f9fdf4224c0fdecbfa86c12cc9505979a
         with:
           # The development version of adbcdrivermanager from the local path is needed for tests
           extra-packages: any::rcmdcheck, local::../adbcdrivermanager
@@ -105,7 +105,7 @@ jobs:
           ADBC_FLIGHTSQL_TEST_URI="grpc://localhost:8080"
           echo "ADBC_FLIGHTSQL_TEST_URI=${ADBC_FLIGHTSQL_TEST_URI}" >> $GITHUB_ENV
 
-      - uses: r-lib/actions/check-r-package@f9a764fea8d5c63df6ef9a5c7795bf7deb5d7e05  # v2.14.0
+      - uses: r-lib/actions/check-r-package@1e03434f9fdf4224c0fdecbfa86c12cc9505979a  # v2.14.1
         env:
           R_KEEP_PKG_SOURCE: yes
         with:
