@@ -65,7 +65,14 @@ class PostgreSQLQuirks(model.DriverQuirks):
             "sql_schema_term": "schema",
             "sql_catalog_term": "database",
         },
-        supported_xdbc_fields=["xdbc_type_name"],
+        supported_xdbc_fields=[
+            "xdbc_type_name",
+            "xdbc_data_type",
+            "xdbc_sql_data_type",
+            "xdbc_column_size",
+            "xdbc_decimal_digits",
+            "xdbc_datetime_sub",
+        ],
     )
     setup = model.DriverSetup(
         database=_database_args,
