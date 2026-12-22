@@ -90,7 +90,7 @@ jobs:
       - name: Get required Go version
         run: |
           (. ./.env && echo "GO_VERSION=${GO}") >> $GITHUB_ENV
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "${{ env.GO_VERSION }}"
           check-latest: true
@@ -112,7 +112,7 @@ jobs:
           conda install -c conda-forge --file ci/conda_env_cpp.txt
 
       # Windows on ARM
-      - uses: msys2/setup-msys2@ec48f7c5447b3140e2b088413ae3a55687bccb6e  # v2.33.0
+      - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c  # v2.34.0
         if: runner.os == 'Windows' && runner.arch != 'X64'
         id: msys2
         with:
@@ -231,13 +231,19 @@ jobs:
         env:
           RUST_BACKTRACE: "1"
         working-directory: rust
-        run: >
+        run: |
+          # cargo test does not put cdylibs where tests can load them
+          # (https://github.com/rust-lang/cargo/issues/8311)
+          cargo build --workspace
           cargo test --all-targets --workspace
       - name: Test (All Features)
         env:
           RUST_BACKTRACE: "1"
         working-directory: rust
-        run: >
+        run: |
+          # cargo test does not put cdylibs where tests can load them
+          # (https://github.com/rust-lang/cargo/issues/8311)
+          cargo build --all-features --workspace
           cargo test --all-targets --all-features --workspace
       - name: Doctests
         env:

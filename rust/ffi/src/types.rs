@@ -502,8 +502,7 @@ impl TryFrom<&FFI_AdbcError> for Error {
             false => {
                 // SAFETY: we assume that C gives us a valid string.
                 let message = unsafe { CStr::from_ptr(value.message) };
-                let message = message.to_owned();
-                message.into_string()?
+                message.to_string_lossy().into_owned()
             }
         };
 
@@ -737,6 +736,29 @@ mod tests {
         };
         let error_ffi: FFI_AdbcError = error_expected.clone().try_into().unwrap();
         let error_actual: Error = error_ffi.try_into().unwrap();
+        assert_eq!(error_expected, error_actual);
+    }
+
+    #[test]
+    fn test_error_non_utf8_message() {
+        let latin1_message = c"r\xe9sum\xe9";
+        let sqlstate = b"28000".map(|byte| byte as c_char);
+        let error_ffi = FFI_AdbcError {
+            message: latin1_message.as_ptr() as *mut c_char,
+            vendor_code: 42,
+            sqlstate,
+            ..Default::default()
+        };
+        let error_expected = Error {
+            message: "r\u{FFFD}sum\u{FFFD}".into(),
+            status: Status::Unauthenticated,
+            vendor_code: 42,
+            sqlstate,
+            details: None,
+        };
+        let error_actual =
+            crate::options::check_status(constants::ADBC_STATUS_UNAUTHENTICATED, error_ffi)
+                .unwrap_err();
         assert_eq!(error_expected, error_actual);
     }
 

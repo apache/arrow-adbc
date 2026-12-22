@@ -15,9 +15,12 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#include <clocale>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>  // NOLINT [build/c++17]
 #include <limits>
+#include <memory>
 #include <optional>
 #include <regex>
 #include <string>
@@ -832,6 +835,75 @@ TEST_F(SqliteStatementTest, ConstraintErrorNoStream) {
               ::testing::HasSubstr("UNIQUE constraint failed: constrainttable.id"));
 }
 
+// A statement whose result stream is released before completion can fail when
+// it is reset (https://www.sqlite.org/c3ref/reset.html); re-executing it must
+// report that failure.
+TEST(SqliteStatement, ReexecuteReportsDeferredFailure) {
+  const std::string path =
+      (std::filesystem::temp_directory_path() / "adbc_sqlite_deferred_failure.db")
+          .string();
+  std::error_code ec;
+  std::filesystem::remove(path, ec);
+
+  {
+    // Hold a read transaction on another connection so that inserts can't commit
+    sqlite3* other = nullptr;
+    ASSERT_EQ(SQLITE_OK, sqlite3_open(path.c_str(), &other));
+    std::unique_ptr<sqlite3, decltype(&sqlite3_close)> other_guard(other, &sqlite3_close);
+
+    // Create the table, then keep a read transaction open: the ADBC insert below can't
+    // commit while it's held
+    ASSERT_EQ(SQLITE_OK, sqlite3_exec(other,
+                                      "CREATE TABLE deferred (id INTEGER); BEGIN; "
+                                      "SELECT * FROM deferred",
+                                      nullptr, nullptr, nullptr));
+
+    struct AdbcError error = ADBC_ERROR_INIT;
+    adbc_validation::Handle<struct AdbcDatabase> database;
+    adbc_validation::Handle<struct AdbcConnection> connection;
+    adbc_validation::Handle<struct AdbcStatement> statement;
+    constexpr const char* kBatchRows = "adbc.sqlite.query.batch_rows";
+
+    ASSERT_THAT(AdbcDatabaseNew(&database.value, &error),
+                adbc_validation::IsOkStatus(&error));
+    ASSERT_THAT(AdbcDatabaseSetOption(&database.value, "uri", path.c_str(), &error),
+                adbc_validation::IsOkStatus(&error));
+    ASSERT_THAT(AdbcDatabaseInit(&database.value, &error),
+                adbc_validation::IsOkStatus(&error));
+    ASSERT_THAT(AdbcConnectionNew(&connection.value, &error),
+                adbc_validation::IsOkStatus(&error));
+    ASSERT_THAT(AdbcConnectionInit(&connection.value, &database.value, &error),
+                adbc_validation::IsOkStatus(&error));
+    ASSERT_THAT(AdbcStatementNew(&connection.value, &statement.value, &error),
+                adbc_validation::IsOkStatus(&error));
+    ASSERT_THAT(AdbcStatementSetOptionInt(&statement.value, kBatchRows, 1, &error),
+                adbc_validation::IsOkStatus(&error));
+    ASSERT_THAT(AdbcStatementSetSqlQuery(
+                    &statement.value, "INSERT INTO deferred VALUES (1), (2) RETURNING id",
+                    &error),
+                adbc_validation::IsOkStatus(&error));
+    ASSERT_THAT(AdbcStatementPrepare(&statement.value, &error),
+                adbc_validation::IsOkStatus(&error));
+
+    {
+      // Only the first row is read, so the statement does not run to completion
+      adbc_validation::StreamReader reader;
+      ASSERT_THAT(AdbcStatementExecuteQuery(&statement.value, &reader.stream.value,
+                                            &reader.rows_affected, &error),
+                  adbc_validation::IsOkStatus(&error));
+    }
+
+    adbc_validation::StreamReader reader;
+    ASSERT_THAT(AdbcStatementExecuteQuery(&statement.value, &reader.stream.value,
+                                          &reader.rows_affected, &error),
+                adbc_validation::IsStatus(ADBC_STATUS_IO, &error));
+    EXPECT_THAT(error.message, ::testing::HasSubstr("previous execution failed"));
+    error.release(&error);
+  }
+
+  std::filesystem::remove(path, ec);
+}
+
 // -- SQLite Specific Tests ------------------------------------------
 
 constexpr size_t kInferRows = 16;
@@ -1013,9 +1085,110 @@ TEST_F(SqliteReaderTest, IntsFloatsStrs) {
   ASSERT_EQ(NANOARROW_TYPE_STRING, reader.fields[0].type);
 
   ASSERT_NO_FATAL_FAILURE(reader.Next());
+  ASSERT_NO_FATAL_FAILURE(CompareArray<std::string>(reader.array_view->children[0],
+                                                    {"1.0", "1.0", "", "Inf", "-Inf"}));
+}
+
+TEST_F(SqliteReaderTest, InferFloatToStringPreservesPrecision) {
+  ASSERT_NO_FATAL_FAILURE(Exec("CREATE TABLE foo (upcast_col, append_col)"));
   ASSERT_NO_FATAL_FAILURE(
-      CompareArray<std::string>(reader.array_view->children[0],
-                                {"1.000000e+00", "1.000000e+00", "", "inf", "-inf"}));
+      Exec("INSERT INTO foo VALUES "
+           "(123456789.123, 'start'), "
+           "(3.141592653589793, 123456789.123), "
+           "(0.10000000000000002, 3.141592653589793), "
+           "('end', 0.10000000000000002), "
+           "(42, NULL), "
+           "(NULL, 7), "
+           "('original text', '')"));
+
+  adbc_validation::StreamReader reader;
+  ASSERT_NO_FATAL_FAILURE(Exec("SELECT * FROM foo", kInferRows, &reader));
+  ASSERT_EQ(NANOARROW_TYPE_STRING, reader.fields[0].type);
+  ASSERT_EQ(NANOARROW_TYPE_STRING, reader.fields[1].type);
+  ASSERT_NO_FATAL_FAILURE(reader.Next());
+  ASSERT_NO_FATAL_FAILURE(CompareArray<std::string>(
+      reader.array_view->children[0],
+      {"123456789.123", "3.1415926535897931", "0.10000000000000002", "end", "42",
+       std::nullopt, "original text"}));
+  ASSERT_NO_FATAL_FAILURE(CompareArray<std::string>(
+      reader.array_view->children[1], {"start", "123456789.123", "3.1415926535897931",
+                                       "0.10000000000000002", std::nullopt, "7", ""}));
+}
+
+TEST_F(SqliteReaderTest, InferFloatToStringUsesDotDecimalInCommaLocale) {
+  ASSERT_NO_FATAL_FAILURE(Exec("CREATE TABLE foo (col)"));
+  ASSERT_NO_FATAL_FAILURE(Exec("INSERT INTO foo VALUES (1.5), ('text')"));
+  ASSERT_EQ(SQLITE_OK,
+            sqlite3_prepare_v2(db, "SELECT * FROM foo", -1, &stmt, /*pzTail=*/nullptr));
+
+  const char* current_locale = std::setlocale(LC_NUMERIC, nullptr);
+  ASSERT_NE(nullptr, current_locale);
+  const std::string original_locale(current_locale);
+
+  struct RestoreLocale {
+    std::string name;
+    ~RestoreLocale() { std::setlocale(LC_NUMERIC, name.c_str()); }
+  } restore{original_locale};
+
+  const char* comma_locales[] = {"de_DE.UTF-8", "de_DE.utf8", "de_DE",
+                                 "German_Germany.1252"};
+  bool comma_locale_available = false;
+  for (const char* locale : comma_locales) {
+    if (std::setlocale(LC_NUMERIC, locale) != nullptr &&
+        std::strcmp(std::localeconv()->decimal_point, ",") == 0) {
+      comma_locale_available = true;
+      break;
+    }
+  }
+  if (!comma_locale_available) {
+    GTEST_SKIP() << "No decimal-comma locale is installed";
+  }
+
+  adbc_validation::StreamReader reader;
+  ASSERT_THAT(InternalAdbcSqliteExportReader(db, stmt, /*binder=*/nullptr, kInferRows,
+                                             &reader.stream.value, &error),
+              IsOkStatus(&error));
+  ASSERT_NO_FATAL_FAILURE(reader.GetSchema());
+  ASSERT_EQ(NANOARROW_TYPE_STRING, reader.fields[0].type);
+  ASSERT_NO_FATAL_FAILURE(reader.Next());
+  const ArrowStringView actual =
+      ArrowArrayViewGetStringUnsafe(reader.array_view->children[0], 0);
+  EXPECT_EQ(std::string_view(actual.data, actual.size_bytes), "1.5");
+}
+
+TEST_F(SqliteReaderTest, InferFloatToStringIsConsistentAcrossBatchSizes) {
+  const std::string query =
+      "SELECT column1 FROM (VALUES ('start'), (3.141592653589793), "
+      "(0.10000000000000002))";
+  auto read_all = [&](size_t infer_rows, std::vector<std::string>& values) {
+    adbc_validation::StreamReader reader;
+    ASSERT_NO_FATAL_FAILURE(Exec(query, infer_rows, &reader));
+    ASSERT_EQ(NANOARROW_TYPE_STRING, reader.fields[0].type);
+
+    while (true) {
+      ASSERT_EQ(0, reader.MaybeNext());
+      if (!reader.array->release) break;
+      ArrowArrayView* column = reader.array_view->children[0];
+      for (int64_t i = 0; i < column->length; i++) {
+        ASSERT_FALSE(ArrowArrayViewIsNull(column, i));
+        const ArrowStringView value = ArrowArrayViewGetStringUnsafe(column, i);
+        values.emplace_back(value.data, value.size_bytes);
+      }
+    }
+  };
+
+  std::vector<std::string> single_row_batches;
+  read_all(/*infer_rows=*/1, single_row_batches);
+  ASSERT_EQ(SQLITE_OK, sqlite3_finalize(stmt));
+  stmt = nullptr;
+
+  std::vector<std::string> one_inference_batch;
+  read_all(/*infer_rows=*/3, one_inference_batch);
+  ASSERT_EQ(SQLITE_OK, sqlite3_finalize(stmt));
+  stmt = nullptr;
+
+  ASSERT_EQ(3U, single_row_batches.size());
+  EXPECT_EQ(single_row_batches, one_inference_batch);
 }
 
 TEST_F(SqliteReaderTest, InferIntReadInt) {

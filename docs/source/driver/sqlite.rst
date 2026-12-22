@@ -59,8 +59,9 @@ Invalid examples:
 - ``sqlite://file:example.db``
 - ``sqlite://file::memory:?cache=shared``
 
-If omitted, it will default to an in-memory database, but one that is
-shared across all connections.
+If omitted, it defaults to
+``file:adbc_driver_sqlite?mode=memory&cache=shared``, an in-memory database
+shared across all connections from this driver.
 
 .. tab-set::
 
@@ -259,6 +260,25 @@ Driver-specific options:
 ``adbc.sqlite.query.batch_rows``
     The size of batches to read.  Hence, this also controls how many
     rows are read to infer the Arrow type.
+
+Limitations
+===========
+
+Sharing State with Other SQLite Libraries
+-----------------------------------------
+
+In-memory databases and other in-process SQLite state are stored within each
+loaded SQLite library instance.  As a result, the ADBC SQLite driver can only
+share an in-memory database with another SQLite client library if both use the
+same SQLite library instance:
+
+- **Python wheels (PyPI)**: No state is shared with standard library
+  ``sqlite3``.
+
+- **conda-forge**: So long as both Python and the driver come from
+  conda-forge, they can share an in-memory database by opening the same
+  shared-cache URI.  With Python's ``sqlite3`` module, pass ``uri=True`` to
+  ``sqlite3.connect()`` and use SQLite's ``file:`` URI syntax.
 
 Software Versions
 =================

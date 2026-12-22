@@ -167,6 +167,16 @@ The ``mode`` parameter can be:
 - ``:create`` - Create a new table (default)
 - ``:append`` - Append to an existing table
 - ``:replace`` - Replace an existing table
+- ``:create_append`` - Create a new table or append to an existing table
+
+The ``catalog`` parameter specifies the catalog of the table to ingest
+into.
+
+The ``db_schema`` parameter specifies the database schema of the table
+to ingest into.
+
+The ``temporary`` parameter specifies whether to ingest into a temporary
+table or not.
 
 Getting Database/Driver Metadata
 =================================

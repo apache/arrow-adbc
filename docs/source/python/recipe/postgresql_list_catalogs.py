@@ -36,7 +36,11 @@ with conn.cursor() as cur:
 conn.commit()
 
 #: The data is given as a PyArrow RecordBatchReader.
-objects = conn.adbc_get_objects(depth="all").read_all()
+objects = conn.adbc_get_objects(
+    depth="all",
+    catalog_filter="postgres",
+    db_schema_filter="public",
+).read_all()
 
 #: We'll convert it to plain Python data for convenience.
 objects = objects.to_pylist()

@@ -169,7 +169,9 @@ test_apt() {
     verify_type=staging-${verify_type}
   fi
   for target in "debian:trixie" \
-                "ubuntu:jammy"; do \
+                "ubuntu:jammy" \
+                "ubuntu:noble" \
+                "ubuntu:resolute"; do \
     show_info "Verifying ${target}..."
     if ! docker run \
 	   --rm \
@@ -297,7 +299,7 @@ install_go() {
     return 0
   fi
 
-  local version=1.26.11
+  local version=1.26.12
   show_info "Installing go version ${version}..."
 
   local arch="$(uname -m)"

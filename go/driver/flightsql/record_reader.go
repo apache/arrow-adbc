@@ -217,11 +217,10 @@ func newRecordReader(ctx context.Context, cfg recordReaderConfig, opts ...grpc.C
 	for i, ep := range endpoints {
 		endpoint := ep
 		endpointIndex := i
-		// Offset the endpoint index for the log records to account for endpoint 0
-		// having been processed above when info.Schema was unset.
-		logEndpointIndex := endpointIndex
+		// Offset the endpoint index to account for endpoint 0 having been
+		// processed above (in chs[0]) when info.Schema was unset.
 		if info.Schema == nil {
-			logEndpointIndex = endpointIndex + 1
+			endpointIndex = i + 1
 		}
 		chs[endpointIndex] = make(chan arrow.RecordBatch, cfg.bufferSize)
 		goEndpoint(func() error {
@@ -230,7 +229,7 @@ func newRecordReader(ctx context.Context, cfg recordReaderConfig, opts ...grpc.C
 				defer close(chs[endpointIndex])
 			}
 
-			epAttrs := endpointTraceKeyValues(logEndpointIndex, numEndpoints, endpoint)
+			epAttrs := endpointTraceKeyValues(endpointIndex, numEndpoints, endpoint)
 			span.AddEvent("endpoint_stream.opening", trace.WithAttributes(epAttrs...))
 			doGetStart := newStreamProgress()
 			endpointCtx, responseMetadata := withResponseMetadata(ctx)
@@ -248,13 +247,13 @@ func newRecordReader(ctx context.Context, cfg recordReaderConfig, opts ...grpc.C
 					)...,
 				))
 				return adbcFromFlightStatusWithDetails(err, responseMetadata.snapshot(), nil,
-					"DoGet: endpoint %d: %s", logEndpointIndex, endpoint.Location)
+					"DoGet: endpoint %d: %s", endpointIndex, endpoint.Location)
 			}
 			defer rdr.Release()
 
 			streamSchema := utils.RemoveSchemaMetadata(rdr.Schema())
 			if !streamSchema.Equal(referenceSchema) {
-				err = fmt.Errorf("endpoint %d returned inconsistent schema: expected %s but got %s", logEndpointIndex, referenceSchema.String(), streamSchema.String())
+				err = fmt.Errorf("endpoint %d returned inconsistent schema: expected %s but got %s", endpointIndex, referenceSchema.String(), streamSchema.String())
 				span.RecordError(err, trace.WithAttributes(
 					append(
 						append([]attribute.KeyValue{}, epAttrs...),
@@ -284,7 +283,7 @@ func newRecordReader(ctx context.Context, cfg recordReaderConfig, opts ...grpc.C
 					)...,
 				))
 				return adbcFromFlightStatusWithDetails(err, responseMetadata.snapshot(), nil,
-					"DoGet: endpoint %d: %s", logEndpointIndex, endpoint.Location)
+					"DoGet: endpoint %d: %s", endpointIndex, endpoint.Location)
 			}
 			span.AddEvent("endpoint_stream.completed", trace.WithAttributes(
 				append(append([]attribute.KeyValue{}, epAttrs...),

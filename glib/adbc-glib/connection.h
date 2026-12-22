@@ -223,6 +223,9 @@ gboolean gadbc_connection_release(GADBCConnection* connection, GError** error);
 GADBC_AVAILABLE_IN_0_1
 gboolean gadbc_connection_set_option(GADBCConnection* connection, const gchar* key,
                                      const gchar* value, GError** error);
+GADBC_AVAILABLE_IN_1_14
+gchar* gadbc_connection_get_option(GADBCConnection* connection, const gchar* key,
+                                   GError** error);
 GADBC_AVAILABLE_IN_0_4
 gboolean gadbc_connection_set_auto_commit(GADBCConnection* connection,
                                           gboolean auto_commit, GError** error);

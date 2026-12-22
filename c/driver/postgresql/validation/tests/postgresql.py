@@ -38,8 +38,8 @@ class PostgreSQLQuirks(model.DriverQuirks):
     driver = "adbc_driver_postgresql"
     driver_name = "ADBC PostgreSQL Driver"
     vendor_name = "PostgreSQL"
-    vendor_version = re.compile(r"18[0-9]{4}")
-    short_version = "18"
+    vendor_version = re.compile(r"19[0-9]{4}")
+    short_version = "19"
     features = model.DriverFeatures(
         connection_get_table_schema=True,
         connection_transactions=True,
@@ -61,6 +61,10 @@ class PostgreSQLQuirks(model.DriverQuirks):
         current_catalog="postgres",
         current_schema="public",
         secondary_schema="secondary",
+        supported_info_fields={
+            "sql_schema_term": "schema",
+            "sql_catalog_term": "database",
+        },
         supported_xdbc_fields=["xdbc_type_name"],
     )
     setup = model.DriverSetup(
@@ -243,17 +247,26 @@ class MaterializeQuirks(PostgreSQLQuirks):
 
 
 class ParadeDBQuirks(PostgreSQLQuirks):
-    pass
+    vendor_version = re.compile(r"18[0-9]{4}")
+    short_version = "18"
 
 
 class TimescaleDBQuirks(PostgreSQLQuirks):
-    pass
+    vendor_version = re.compile(r"18[0-9]{4}")
+    short_version = "18"
 
 
 class YugabyteDBQuirks(PostgreSQLQuirks):
     vendor_version = re.compile(r"15[0-9]{4}")
     short_version = "15"
     features = PostgreSQLQuirks.features.with_values(current_catalog="yugabyte")
+
+    @property
+    def queries_paths(self) -> tuple[Path, ...]:
+        return (
+            *super().queries_paths,
+            Path(__file__).parent.parent / "queries-yugabytedb",
+        )
 
 
 class AlloyDBOmniQuirks(PostgreSQLQuirks):

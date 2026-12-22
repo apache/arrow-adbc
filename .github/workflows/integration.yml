@@ -135,7 +135,7 @@ jobs:
             --file ci/conda_env_cpp.txt \
             --file ci/conda_env_python.txt
           pip install pytest-error-for-skips
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "${{ env.GO_VERSION }}"
           check-latest: true
@@ -219,7 +219,7 @@ jobs:
         run: |
           ./ci/scripts/cpp_build.sh "$(pwd)" "$(pwd)/build"
           ./ci/scripts/python_build.sh "$(pwd)" "$(pwd)/build"
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
       - name: Run SQLite validation suite
         env:
           ADBC_USE_ASAN: "ON"
@@ -290,7 +290,7 @@ jobs:
           path: postgresql-build.tgz
 
   postgresql-test:
-    name: "PostgreSQL (14-18)"
+    name: "PostgreSQL (15-19)"
     needs: postgresql-build
     runs-on: ubuntu-latest
     steps:
@@ -326,7 +326,7 @@ jobs:
       - name: Work around ASAN issue (GH-1617)
         run: |
           sudo sysctl vm.mmap_rnd_bits=28
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: postgresql-build
@@ -334,7 +334,7 @@ jobs:
         run: |
           tar --extract --gzip --file postgresql-build.tgz
           echo "PYTHONPATH=$(pwd)/python/adbc_driver_manager:$(pwd)/python/adbc_driver_postgresql" >> "$GITHUB_ENV"
-      - name: Run PostgreSQL 14-18 tests
+      - name: Run PostgreSQL 15-19 tests
         env:
           ADBC_POSTGRESQL_TEST_URI: postgresql://localhost:5432/postgres?user=postgres&password=password
           ADBC_USE_ASAN: "ON"
@@ -342,14 +342,14 @@ jobs:
           BUILD_ALL: "0"
           BUILD_DRIVER_POSTGRESQL: "1"
         run: |
-          for postgres_version in 14 15 16 17 18; do
+          for postgres_version in 15 16 17 18 19; do
             echo "::group::PostgreSQL $postgres_version"
             export POSTGRES_VERSION="$postgres_version"
             docker compose up --wait --detach postgres-test
             ./ci/scripts/cpp_test.sh "$(pwd)/build"
             env PYTEST_ADDOPTS=--error-for-skips \
               ./ci/scripts/python_test.sh "$(pwd)" "$(pwd)/build"
-            if [ "$postgres_version" = "18" ]; then
+            if [ "$postgres_version" = "19" ]; then
               uv --project=./c/driver/postgresql/validation/ run \
                 ci/scripts/validate.sh "$(pwd)" --vendor postgresql
               env POSTGRES_TYPE_RESOLVER_MODE=builtin \
@@ -452,7 +452,7 @@ jobs:
       - name: Work around ASAN issue (GH-1617)
         run: |
           sudo sysctl vm.mmap_rnd_bits=28
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: postgresql-build
@@ -503,7 +503,7 @@ jobs:
       - name: Get required Go version
         run: |
           (. .env && echo "GO_VERSION=${GO}") >> $GITHUB_ENV
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "${{ env.GO_VERSION }}"
           check-latest: true

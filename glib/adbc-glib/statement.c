@@ -258,11 +258,76 @@ gboolean gadbc_statement_set_ingest_mode(GADBCStatement* statement, GADBCIngestM
     case GADBC_INGEST_MODE_APPEND:
       mode_value = ADBC_INGEST_OPTION_MODE_APPEND;
       break;
+    case GADBC_INGEST_MODE_REPLACE:
+      mode_value = ADBC_INGEST_OPTION_MODE_REPLACE;
+      break;
+    case GADBC_INGEST_MODE_CREATE_APPEND:
+      mode_value = ADBC_INGEST_OPTION_MODE_CREATE_APPEND;
+      break;
     default:
       break;
   }
   return gadbc_statement_set_option_internal(statement, ADBC_INGEST_OPTION_MODE,
                                              mode_value, context, error);
+}
+
+/**
+ * gadbc_statement_set_ingest_target_catalog:
+ * @statement: A #GADBCStatement.
+ * @catalog: A catalog name of the table to be ingested.
+ * @error: (out) (optional): Return location for a #GError or %NULL.
+ *
+ * Set an ingest target catalog name on a statement.
+ *
+ * Returns: %TRUE if catalog is set successfully, %FALSE otherwise.
+ *
+ * Since: 1.14.0
+ */
+gboolean gadbc_statement_set_ingest_target_catalog(GADBCStatement* statement,
+                                                   const gchar* catalog, GError** error) {
+  const gchar* context = "[adbc][statement][set-ingest-target-catalog]";
+  return gadbc_statement_set_option_internal(statement, ADBC_INGEST_OPTION_TARGET_CATALOG,
+                                             catalog, context, error);
+}
+
+/**
+ * gadbc_statement_set_ingest_target_db_schema:
+ * @statement: A #GADBCStatement.
+ * @db_schema: A database schema name of the table to be ingested.
+ * @error: (out) (optional): Return location for a #GError or %NULL.
+ *
+ * Set an ingest target database schema name on a statement.
+ *
+ * Returns: %TRUE if database schema is set successfully, %FALSE otherwise.
+ *
+ * Since: 1.14.0
+ */
+gboolean gadbc_statement_set_ingest_target_db_schema(GADBCStatement* statement,
+                                                     const gchar* db_schema,
+                                                     GError** error) {
+  const gchar* context = "[adbc][statement][set-ingest-target-db-schema]";
+  return gadbc_statement_set_option_internal(
+      statement, ADBC_INGEST_OPTION_TARGET_DB_SCHEMA, db_schema, context, error);
+}
+
+/**
+ * gadbc_statement_set_ingest_temporary:
+ * @statement: A #GADBCStatement.
+ * @temporary: Whether into ingest to a temporary table or not.
+ * @error: (out) (optional): Return location for a #GError or %NULL.
+ *
+ * Set whether to use a temporary table for ingestion on a statement.
+ *
+ * Returns: %TRUE if this is set successfully, %FALSE otherwise.
+ *
+ * Since: 1.14.0
+ */
+gboolean gadbc_statement_set_ingest_temporary(GADBCStatement* statement,
+                                              gboolean temporary, GError** error) {
+  const gchar* context = "[adbc][statement][set-ingest-temporary]";
+  return gadbc_statement_set_option_internal(
+      statement, ADBC_INGEST_OPTION_TEMPORARY,
+      temporary ? ADBC_OPTION_VALUE_ENABLED : ADBC_OPTION_VALUE_DISABLED, context, error);
 }
 
 /**

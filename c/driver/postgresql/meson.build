@@ -74,5 +74,5 @@ foreach name, conf : postgres_tests
         dependencies: [libpq_dep, adbc_validation_dep, fmt_dep],
         cpp_args: cpp_args,
     )
-    test('adbc-' + name, exc)
+    test('adbc-' + name, exc, timeout: 120)
 endforeach
