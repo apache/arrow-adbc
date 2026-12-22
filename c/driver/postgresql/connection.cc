@@ -40,6 +40,7 @@
 #include <fmt/format.h>
 #include <libpq-fe.h>
 
+#include "column_metadata.h"
 #include "database.h"
 #include "driver/common/utils.h"
 #include "driver/framework/objects.h"
@@ -95,16 +96,33 @@ static const char* kTablesQueryAll = R"sql(
 )sql";
 
 // Parameterized on schema_name, table_name
-static const char* kColumnsQueryAll =
-    "SELECT attr.attname, attr.attnum, "
-    "pg_catalog.col_description(cls.oid, attr.attnum), "
-    "typ.typname "
-    "FROM pg_catalog.pg_attribute AS attr "
-    "INNER JOIN pg_catalog.pg_class AS cls ON attr.attrelid = cls.oid "
-    "INNER JOIN pg_catalog.pg_namespace AS nsp ON nsp.oid = cls.relnamespace "
-    "INNER JOIN pg_catalog.pg_type AS typ ON attr.atttypid = typ.oid "
-    "WHERE attr.attnum > 0 AND NOT attr.attisdropped "
-    "AND nsp.nspname = $1 AND cls.relname = $2";
+// Follow domains and arrays without relying on the connection's type cache,
+// which may predate the creation of the column type.
+static const char* kColumnsQueryAll = R"sql(
+    WITH RECURSIVE cols AS (
+      SELECT attr.attname, attr.attnum, attr.attrelid, attr.atttypid,
+             attr.atttypmod, attr.atttypid AS resolved, false AS is_array
+      FROM pg_catalog.pg_attribute attr
+      JOIN pg_catalog.pg_class cls ON attr.attrelid = cls.oid
+      JOIN pg_catalog.pg_namespace nsp ON nsp.oid = cls.relnamespace
+      WHERE attr.attnum > 0 AND NOT attr.attisdropped
+        AND nsp.nspname = $1 AND cls.relname = $2
+      UNION ALL
+      SELECT c.attname, c.attnum, c.attrelid, c.atttypid,
+             CASE WHEN c.atttypmod < 0 THEN t.typtypmod ELSE c.atttypmod END,
+             CASE WHEN t.typtype = 'd' THEN t.typbasetype ELSE t.typelem END,
+             c.is_array OR t.typtype <> 'd'
+      FROM cols c JOIN pg_catalog.pg_type t ON t.oid = c.resolved
+      WHERE t.typtype = 'd' OR t.typinput = 'pg_catalog.array_in'::regproc
+    )
+    SELECT attr.attname, attr.attnum, pg_catalog.col_description(attr.attrelid, attr.attnum),
+           typ.typname, attr.atttypid, attr.atttypmod, base.typtype,
+           CASE WHEN base.typnamespace = 11 THEN base.typname ELSE '' END, attr.is_array
+    FROM cols attr
+    JOIN pg_catalog.pg_type typ ON attr.atttypid = typ.oid
+    JOIN pg_catalog.pg_type base ON attr.resolved = base.oid
+    WHERE base.typtype <> 'd' AND base.typinput <> 'pg_catalog.array_in'::regproc
+)sql";
 
 // Parameterized on schema_name, table_name
 static const char* kConstraintsQueryAll =
@@ -190,8 +208,8 @@ class PostgresGetObjectsHelper : public adbc::driver::GetObjectsHelper {
         some_schemas_(conn, SchemaQuery()),
         all_tables_(conn, kTablesQueryAll),
         some_tables_(conn, TablesQuery()),
-        all_columns_(conn, kColumnsQueryAll),
-        some_columns_(conn, ColumnsQuery()),
+        all_columns_(conn, ColumnsQuery(false)),
+        some_columns_(conn, ColumnsQuery(true)),
         all_constraints_(conn, kConstraintsQueryAll),
         some_constraints_(conn, ConstraintsQuery()),
         cancelled_(cancelled) {}
@@ -333,12 +351,13 @@ class PostgresGetObjectsHelper : public adbc::driver::GetObjectsHelper {
     if (!next_column_[2].is_null) {
       col.remarks = next_column_[2].value();
     }
-    if (!next_column_[3].is_null) {
-      if (!col.xdbc) {
-        col.xdbc = adbc::driver::GetObjectsHelper::ColumnXdbc();
-      }
-      col.xdbc->xdbc_type_name = next_column_[3].value();
-    }
+    int64_t oid, modifier;
+    UNWRAP_RESULT(oid, next_column_[4].ParseInteger());
+    UNWRAP_RESULT(modifier, next_column_[5].ParseInteger());
+    col.xdbc =
+        ColumnMetadata(static_cast<uint32_t>(oid), next_column_[3].value(),
+                       next_column_[7].value(), next_column_[6].value(),
+                       static_cast<int32_t>(modifier), next_column_[8].value() == "t");
 
     return col;
   }
@@ -444,8 +463,9 @@ class PostgresGetObjectsHelper : public adbc::driver::GetObjectsHelper {
   }
 
   // Parameterized on schema_name, table_name, column_name
-  static std::string ColumnsQuery() {
-    return std::string(kColumnsQueryAll) + " AND attr.attname LIKE $3";
+  static std::string ColumnsQuery(bool filtered) {
+    return std::string(kColumnsQueryAll) + (filtered ? " AND attr.attname LIKE $3" : "") +
+           " ORDER BY attr.attnum";
   }
 
   // Parameterized on schema_name, table_name, column_name
