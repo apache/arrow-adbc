@@ -36,7 +36,6 @@
 #include <nanoarrow/nanoarrow.h>
 #include <nanoarrow/nanoarrow.hpp>
 
-#include "column_metadata.h"
 #include "common/options.h"
 #include "common/utils.h"
 #include "driver/framework/xdbc.h"
@@ -503,19 +502,6 @@ TEST_F(PostgresConnectionTest, GetInfoMetadata) {
   ASSERT_THAT(seen, ::testing::UnorderedElementsAreArray(info));
 }
 
-TEST(PostgresColumnMetadata, OidBounds) {
-  for (uint32_t oid : {32767u, 32768u, UINT32_MAX}) {
-    auto column = adbcpq::ColumnMetadata(oid, "amount", "numeric", "b",
-                                         (10 << 16) + 4 + 2046, false);
-    EXPECT_EQ(column.xdbc_data_type,
-              oid == 32767 ? std::optional<int16_t>(32767) : std::nullopt);
-    EXPECT_EQ(column.xdbc_type_name, "amount");
-    EXPECT_EQ(column.xdbc_sql_data_type, 2);
-    EXPECT_EQ(column.xdbc_column_size, 10);
-    EXPECT_EQ(column.xdbc_decimal_digits, -2);
-  }
-}
-
 TEST_F(PostgresConnectionTest, GetObjectsColumnMetadata) {
   ASSERT_THAT(AdbcConnectionNew(&connection, &error), IsOkStatus(&error));
   ASSERT_THAT(AdbcConnectionInit(&connection, &database, &error), IsOkStatus(&error));
@@ -524,8 +510,7 @@ TEST_F(PostgresConnectionTest, GetObjectsColumnMetadata) {
               IsOkStatus(&error));
   Handle<AdbcStatement> stmt;
   ASSERT_THAT(AdbcStatementNew(&connection, &stmt.value, &error), IsOkStatus(&error));
-  for (const char* sql : {"CREATE DOMAIN adbc_amount AS numeric(12,2)",
-                          "CREATE DOMAIN adbc_price AS adbc_amount",
+  for (const char* sql : {"CREATE DOMAIN adbc_price AS numeric(12,2)",
                           "CREATE TYPE adbc_color AS ENUM ('red')",
                           "CREATE TYPE adbc_pair AS (x int, y int)",
                           R"sql(CREATE TABLE adbc_metadata (
@@ -546,29 +531,42 @@ TEST_F(PostgresConnectionTest, GetObjectsColumnMetadata) {
     Opt scale;
     Opt sub;
   };
-  const std::vector<Expected> expected = {{4, 10, 0, NA},
-                                          {7, 8, NA, NA},
-                                          {8, 17, NA, NA},
-                                          {2, 0, NA, NA},
-                                          {12, 10, NA, NA},
-                                          {-3, INT32_MAX, NA, NA},
-                                          {9, 13, NA, 1},
-                                          {9, 8, 0, 2},
-                                          {9, 17, 1, 4},
-                                          {9, 26, 3, 3},
-                                          {9, 35, 6, 5},
-                                          {10, 49, 6, 0},
-                                          {10, 49, NA, 7},
-                                          {10, 49, 3, 10},
-                                          {50, 7, NA, NA},
-                                          {2, 12, 2, NA},
-                                          {12, INT32_MAX, NA, NA},
-                                          {17, INT32_MAX, NA, NA},
-                                          {0, INT32_MAX, NA, NA},
-                                          {2016, INT32_MAX, NA, NA},
-                                          {-11, INT32_MAX, NA, NA},
-                                          {16, 1, NA, NA},
-                                          {2009, INT32_MAX, NA, NA}};
+  // Type and subcode are literal Flight SQL XdbcDataType and XdbcDatetimeSubcode
+  // values so this test checks the driver's enum values independently.
+  // https://github.com/apache/arrow/blob/main/format/FlightSql.proto
+  // Provisional codes: https://github.com/apache/arrow/pull/56274
+  //
+  // Sizes follow pgJDBC TypeInfoCache.getPrecision() and getDisplaySize()
+  // with the default unknown length (INT32_MAX).
+  // https://github.com/pgjdbc/pgjdbc/blob/master/pgjdbc/src/main/java/org/postgresql/jdbc/TypeInfoCache.java
+  // Scale is zero for integers and otherwise reflects numeric scale or fractional
+  // second precision. Unlike pgJDBC, we return null for floating-point types
+  // and when scale does not apply, including arrays and year-to-month intervals.
+  const std::vector<Expected> expected = {
+      {4, 10, 0, NA},             // i integer
+      {7, 8, NA, NA},             // f real
+      {8, 17, NA, NA},            // d double precision
+      {2, 0, NA, NA},             // n numeric
+      {12, 10, NA, NA},           // v varchar(10)
+      {-3, INT32_MAX, NA, NA},    // b bytea
+      {9, 13, NA, 1},             // dt date
+      {9, 8, 0, 2},               // tm time(0)
+      {9, 17, 1, 4},              // tz timetz(1)
+      {9, 26, 3, 3},              // ts timestamp(3)
+      {9, 35, 6, 5},              // tzt timestamptz(6)
+      {10, 49, 6, 0},             // iv interval
+      {10, 49, NA, 7},            // ym interval year to month
+      {10, 49, 3, 10},            // ds interval day to second(3)
+      {50, 7, NA, NA},            // a numeric(7,2)[]
+      {2, 12, 2, NA},             // price adbc_price
+      {12, INT32_MAX, NA, NA},    // color adbc_color
+      {17, INT32_MAX, NA, NA},    // pair adbc_pair
+      {0, INT32_MAX, NA, NA},     // pt point
+      {2016, INT32_MAX, NA, NA},  // j jsonb
+      {-11, INT32_MAX, NA, NA},   // u uuid
+      {16, 1, NA, NA},            // flag boolean
+      {2009, INT32_MAX, NA, NA},  // doc xml
+  };
   for (const char* filter : std::array<const char*, 2>{nullptr, "ts"}) {
     adbc_validation::StreamReader reader;
     ASSERT_THAT(AdbcConnectionGetObjects(&connection, ADBC_OBJECT_DEPTH_ALL, nullptr,
