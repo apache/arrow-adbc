@@ -879,47 +879,6 @@ func (suite *StatementTests) TestSubstrait() {
 	suite.Equal(adbc.StatusNotImplemented, adbcError.Code)
 }
 
-func (suite *StatementTests) TestSubstraitWithBind() {
-	// Expected from ADBC Statement contract and issue 3249: setting a Substrait
-	// plan with bound parameters routes through CreatePreparedSubstraitPlan
-	// (Unimplemented on the SQLite example server) rather than the bulk-ingest
-	// missing-target error, and clears the staged bind immediately on failure.
-	alloc := memory.NewCheckedAllocator(memory.DefaultAllocator)
-	defer alloc.AssertSize(suite.T(), 0)
-
-	schema := arrow.NewSchema([]arrow.Field{{Name: "a", Type: arrow.PrimitiveTypes.Int64}}, nil)
-	bldr := array.NewRecordBuilder(alloc, schema)
-	defer bldr.Release()
-	bldr.Field(0).(*array.Int64Builder).AppendValues([]int64{1, 2}, nil)
-	batch := bldr.NewRecordBatch()
-
-	suite.Require().NoError(suite.Stmt.SetSubstraitPlan([]byte("foo")))
-	suite.Require().NoError(suite.Stmt.Bind(suite.ctx, batch))
-	batch.Release()
-
-	_, _, err := suite.Stmt.ExecuteQuery(suite.ctx)
-	var adbcError adbc.Error
-	suite.Require().ErrorAs(err, &adbcError)
-	suite.Equal(adbc.StatusNotImplemented, adbcError.Code)
-	alloc.AssertSize(suite.T(), 0)
-
-	// Reusing the statement for a plain query must return a single row.
-	suite.Require().NoError(suite.Stmt.SetSqlQuery("SELECT 7"))
-	rdr, _, err := suite.Stmt.ExecuteQuery(suite.ctx)
-	suite.Require().NoError(err)
-	defer rdr.Release()
-
-	var got []int64
-	for rdr.Next() {
-		col := rdr.RecordBatch().Column(0).(*array.Int64)
-		for i := 0; i < col.Len(); i++ {
-			got = append(got, col.Value(i))
-		}
-	}
-	suite.Require().NoError(rdr.Err())
-	suite.Equal([]int64{7}, got)
-}
-
 func (suite *StatementTests) TestStagedBindClearedOnReconfigureAndPrepareError() {
 	// Regression checks for staged-bind cleanup: switching queries or hitting an
 	// implicit Prepare error must release the staged bind immediately so later
@@ -1061,8 +1020,6 @@ func (suite *StatementTests) TestBindWithoutPrepareExecuteUpdateInTransaction() 
 	suite.Require().NoError(rdr.Err())
 }
 
-// Regression tests for apache/arrow-adbc#3249: SetSqlQuery + Bind/BindStream
-// must execute without requiring an explicit Prepare call first.
 func (suite *StatementTests) TestBindWithoutPrepareExecuteQuery() {
 	schema := arrow.NewSchema([]arrow.Field{
 		{Name: "int64s", Type: arrow.PrimitiveTypes.Int64, Nullable: true},

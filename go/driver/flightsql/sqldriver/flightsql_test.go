@@ -121,8 +121,6 @@ func (suite *SQLDriverFlightSQLSuite) TestQuery() {
 	}
 }
 
-// Regression test for apache/arrow-adbc#3249: database/sql Query/QueryRow with
-// parameters calls Statement.Bind and ExecuteQuery without calling Prepare.
 func (suite *SQLDriverFlightSQLSuite) TestParameterizedQueryAndExec() {
 	db, err := sql.Open("flightsql", suite.dsn())
 	suite.Require().NoError(err)
