@@ -19,7 +19,6 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
-using System.Runtime.InteropServices;
 
 namespace Apache.Arrow.Adbc.DriverManager
 {
@@ -66,7 +65,12 @@ namespace Apache.Arrow.Adbc.DriverManager
     ///     </description>
     ///   </item>
     ///   <item>
-    ///     <description>The user-level configuration directory (e.g. <c>~/.config/adbc/profiles</c>).</description>
+    ///     <description>
+    ///       The user-level configuration directory
+    ///       (<c>$XDG_CONFIG_HOME/adbc/profiles</c> or <c>~/.config/adbc/profiles</c> on Linux,
+    ///       <c>~/Library/Application Support/ADBC/Profiles</c> on macOS,
+    ///       <c>%LOCALAPPDATA%\ADBC\Profiles</c> on Windows).
+    ///     </description>
     ///   </item>
     /// </list>
     /// </remarks>
@@ -307,24 +311,6 @@ namespace Apache.Arrow.Adbc.DriverManager
 #endif
         }
 
-        private static string GetUserProfileDirectory()
-        {
-            // ~/.config/adbc/profiles  (Linux / macOS)
-            // %APPDATA%\adbc\profiles  (Windows)
-            if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
-            {
-                string? appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
-                return string.IsNullOrEmpty(appData)
-                    ? string.Empty
-                    : Path.Combine(appData, "adbc", "profiles");
-            }
-            else
-            {
-                string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-                return string.IsNullOrEmpty(home)
-                    ? string.Empty
-                    : Path.Combine(home, ".config", "adbc", "profiles");
-            }
-        }
+        internal static string GetUserProfileDirectory() => AdbcDriverManager.GetUserProfileDirectory();
     }
 }

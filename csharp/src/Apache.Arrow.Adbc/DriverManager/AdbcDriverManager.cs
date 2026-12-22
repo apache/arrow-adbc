@@ -1094,23 +1094,52 @@ namespace Apache.Arrow.Adbc.DriverManager
             return new[] { ".so", ".dylib" };
         }
 
-        private static string GetUserDriverDirectory()
+        internal static string GetUserDriverDirectory() =>
+            GetUserConfigSubdirectory("Drivers", "Drivers", "drivers");
+
+        internal static string GetUserProfileDirectory() =>
+            GetUserConfigSubdirectory("Profiles", "Profiles", "profiles");
+
+        internal static string GetUserConfigSubdirectory(string windowsSubdir, string osxSubdir, string unixSubdir) =>
+            GetUserConfigSubdirectory(
+                RuntimeInformation.IsOSPlatform(OSPlatform.Windows),
+                RuntimeInformation.IsOSPlatform(OSPlatform.OSX),
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                Environment.GetEnvironmentVariable("XDG_CONFIG_HOME"),
+                windowsSubdir,
+                osxSubdir,
+                unixSubdir);
+
+        internal static string GetUserConfigSubdirectory(
+            bool isWindows,
+            bool isOsx,
+            string? localAppData,
+            string? userProfile,
+            string? xdgConfigHome,
+            string windowsSubdir,
+            string osxSubdir,
+            string unixSubdir)
         {
-            if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+            if (isWindows)
             {
-                string? appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
-                return string.IsNullOrEmpty(appData) ? string.Empty : Path.Combine(appData, "adbc", "drivers");
+                return string.IsNullOrEmpty(localAppData)
+                    ? string.Empty
+                    : Path.Combine(localAppData!, "ADBC", windowsSubdir);
             }
-            else if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
+            if (isOsx)
             {
-                string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-                return string.IsNullOrEmpty(home) ? string.Empty : Path.Combine(home, "Library", "Application Support", "ADBC", "Drivers");
+                return string.IsNullOrEmpty(userProfile)
+                    ? string.Empty
+                    : Path.Combine(userProfile!, "Library", "Application Support", "ADBC", osxSubdir);
             }
-            else
+            if (!string.IsNullOrEmpty(xdgConfigHome))
             {
-                string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-                return string.IsNullOrEmpty(home) ? string.Empty : Path.Combine(home, ".config", "adbc", "drivers");
+                return Path.Combine(xdgConfigHome!, "adbc", unixSubdir);
             }
+            return string.IsNullOrEmpty(userProfile)
+                ? string.Empty
+                : Path.Combine(userProfile!, ".config", "adbc", unixSubdir);
         }
 
         private static string GetSystemDriverDirectory()
