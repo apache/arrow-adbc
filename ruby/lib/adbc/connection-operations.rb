@@ -42,15 +42,19 @@ module ADBC
     def info(codes=nil)
       unless codes.nil?
         codes = codes.collect do |code|
-          ADBC::Info.try_convert(code)
+          ADBC::Info.try_convert(code) || code
         end
       end
       get_info(codes) do |table|
         values = {}
         table.raw_records.each do |code, value|
           value = value.values[0] if value.is_a?(Hash)
-          code = ADBC::Info.try_convert(code)
-          values[code.nick.gsub("-", "_").to_sym] = value
+          info = ADBC::Info.try_convert(code)
+          if info
+            values[info.nick.gsub("-", "_").to_sym] = value
+          else
+            values[code] = value
+          end
         end
         values
       end
