@@ -24,9 +24,6 @@ RUN apt update \
 
 COPY --from=spiceai /usr/local/bin/spiced /usr/local/bin/spiced
 
-ADD --checksum=sha256:5987b70eb4b3307f80f4d3af765f37bbf323e8bdd20cb94ab1037e369e5c6098 \
-    https://blobs.duckdb.org/data/tpch-sf0.01-parquet/nation.parquet /app/nation.parquet
-
 # Create the Spicepod configuration file
 COPY <<EOF /app/spicepod.yaml
 version: v1
@@ -34,7 +31,7 @@ kind: Spicepod
 name: app
 
 datasets:
-  - from: file:/app/nation.parquet
+  - from: https://blobs.duckdb.org/data/tpch-sf0.01-parquet/nation.parquet
     name: nation
     params:
       file_format: parquet
