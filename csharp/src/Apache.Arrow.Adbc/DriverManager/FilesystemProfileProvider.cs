@@ -69,7 +69,8 @@ namespace Apache.Arrow.Adbc.DriverManager
     ///       The user-level configuration directory
     ///       (<c>$XDG_CONFIG_HOME/adbc/profiles</c> or <c>~/.config/adbc/profiles</c> on Linux,
     ///       <c>~/Library/Application Support/ADBC/Profiles</c> on macOS,
-    ///       <c>%LOCALAPPDATA%\ADBC\Profiles</c> on Windows).
+    ///       <c>%LOCALAPPDATA%\ADBC\Profiles</c> on Windows). The deprecated pre-1.0 user
+    ///       directory is temporarily searched as a fallback immediately after.
     ///     </description>
     ///   </item>
     /// </list>
@@ -190,7 +191,13 @@ namespace Apache.Arrow.Adbc.DriverManager
         }
 
         /// <inheritdoc/>
-        public ConnectionProfile? GetProfile(string profileName, string? additionalSearchPathList = null)
+        public ConnectionProfile? GetProfile(string profileName, string? additionalSearchPathList = null) =>
+            GetProfile(profileName, additionalSearchPathList, AdbcDriverManager.GetUserProfileDirectories());
+
+        internal ConnectionProfile? GetProfile(
+            string profileName,
+            string? additionalSearchPathList,
+            IEnumerable<string> userProfileDirectories)
         {
             if (profileName == null)
             {
@@ -222,10 +229,12 @@ namespace Apache.Arrow.Adbc.DriverManager
                 dirs.AddRange(SplitPathList(profilePathEnv!));
             }
 
-            string userDir = GetUserProfileDirectory();
-            if (!string.IsNullOrEmpty(userDir))
+            foreach (string userDir in userProfileDirectories)
             {
-                dirs.Add(userDir);
+                if (!string.IsNullOrEmpty(userDir))
+                {
+                    dirs.Add(userDir);
+                }
             }
 
             string fileName = EnsureTomlExtension(profileName);
@@ -310,7 +319,5 @@ namespace Apache.Arrow.Adbc.DriverManager
             return Path.IsPathRooted(path);
 #endif
         }
-
-        internal static string GetUserProfileDirectory() => AdbcDriverManager.GetUserProfileDirectory();
     }
 }

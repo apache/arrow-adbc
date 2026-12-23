@@ -16,7 +16,9 @@
  */
 
 using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using Apache.Arrow.Adbc.DriverManager;
 using Xunit;
@@ -24,62 +26,150 @@ using Xunit;
 namespace Apache.Arrow.Adbc.Tests.DriverManager
 {
     [Collection(DriverManagerSecurityCollection.Name)]
-    public class UserConfigDirectoryTests
+    public class UserConfigDirectoryTests : IDisposable
     {
+        private readonly List<string> _tempDirs = new List<string>();
+
+        private static string NativeScheme =>
+#if NETFRAMEWORK
+            "netfx:";
+#else
+            "dotnet:";
+#endif
+
+        public void Dispose()
+        {
+            foreach (string dir in _tempDirs)
+            {
+                try
+                {
+                    if (Directory.Exists(dir))
+                        Directory.Delete(dir, recursive: true);
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        private string CreateTempDir()
+        {
+            string dir = Path.Combine(Path.GetTempPath(), "adbc_ucd_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+            _tempDirs.Add(dir);
+            return dir;
+        }
+
+        private static void WriteManagedManifest(string directory, string driverName, Type driverType)
+        {
+            string assemblyPath = typeof(FakeAdbcDriver).Assembly.Location.Replace("\\", "\\\\");
+            string toml =
+                "manifest_version = 1\n" +
+                "\n[Driver]\n" +
+                "entrypoint = \"" + NativeScheme + driverType.FullName + "\"\n" +
+                "shared = \"" + assemblyPath + "\"\n";
+            File.WriteAllText(Path.Combine(directory, driverName + ".toml"), toml);
+        }
+
         [Theory]
-        [InlineData("Drivers", "Drivers", "drivers")]
-        [InlineData("Profiles", "Profiles", "profiles")]
-        public void Windows_UsesLocalAppData(string windowsSubdir, string osxSubdir, string unixSubdir)
+        [InlineData("Drivers", "drivers", false)]
+        [InlineData("Profiles", "profiles", true)]
+        public void Windows_ReturnsLocalAppDataThenLegacyAppData(
+            string titledSubdir,
+            string unixSubdir,
+            bool includeMacOsLegacyFallback)
         {
             string localAppData = Path.Combine("base", "Local");
-            string result = AdbcDriverManager.GetUserConfigSubdirectory(
+            string appData = Path.Combine("base", "Roaming");
+
+            IReadOnlyList<string> dirs = AdbcDriverManager.GetUserConfigDirectories(
                 isWindows: true,
                 isOsx: false,
                 localAppData: localAppData,
+                appData: appData,
                 userProfile: Path.Combine("base", "Home"),
                 xdgConfigHome: Path.Combine("base", "Xdg"),
-                windowsSubdir,
-                osxSubdir,
-                unixSubdir);
+                titledSubdir,
+                unixSubdir,
+                includeMacOsLegacyFallback);
 
-            Assert.Equal(Path.Combine(localAppData, "ADBC", windowsSubdir), result);
+            Assert.Equal(
+                new[]
+                {
+                    Path.Combine(localAppData, "ADBC", titledSubdir),
+                    Path.Combine(appData, "adbc", unixSubdir),
+                },
+                dirs);
         }
 
-        [Theory]
-        [InlineData(null)]
-        [InlineData("")]
-        public void Windows_EmptyLocalAppData_ReturnsEmpty(string? localAppData)
+        [Fact]
+        public void Windows_MissingLocalOrAppData_OmitsEmptyEntries()
         {
-            string result = AdbcDriverManager.GetUserConfigSubdirectory(
-                isWindows: true,
-                isOsx: false,
-                localAppData: localAppData,
-                userProfile: Path.Combine("base", "Home"),
-                xdgConfigHome: Path.Combine("base", "Xdg"),
-                "Drivers",
-                "Drivers",
-                "drivers");
+            string localAppData = Path.Combine("base", "Local");
+            string appData = Path.Combine("base", "Roaming");
 
-            Assert.Equal(string.Empty, result);
+            Assert.Equal(
+                new[] { Path.Combine(appData, "adbc", "drivers") },
+                AdbcDriverManager.GetUserConfigDirectories(
+                    isWindows: true, isOsx: false, localAppData: null, appData: appData,
+                    userProfile: null, xdgConfigHome: null, "Drivers", "drivers", false));
+
+            Assert.Equal(
+                new[] { Path.Combine(localAppData, "ADBC", "Profiles") },
+                AdbcDriverManager.GetUserConfigDirectories(
+                    isWindows: true, isOsx: false, localAppData: localAppData, appData: "",
+                    userProfile: null, xdgConfigHome: null, "Profiles", "profiles", true));
+
+            Assert.Empty(
+                AdbcDriverManager.GetUserConfigDirectories(
+                    isWindows: true, isOsx: false, localAppData: "", appData: null,
+                    userProfile: Path.Combine("base", "Home"), xdgConfigHome: null, "Drivers", "drivers", false));
         }
 
-        [Theory]
-        [InlineData("Drivers", "Drivers", "drivers")]
-        [InlineData("Profiles", "Profiles", "profiles")]
-        public void MacOs_UsesLibraryApplicationSupport(string windowsSubdir, string osxSubdir, string unixSubdir)
+        [Fact]
+        public void MacOs_Drivers_ReturnsOnlyLibraryApplicationSupport()
         {
             string home = Path.Combine("base", "Home");
-            string result = AdbcDriverManager.GetUserConfigSubdirectory(
+
+            IReadOnlyList<string> dirs = AdbcDriverManager.GetUserConfigDirectories(
                 isWindows: false,
                 isOsx: true,
                 localAppData: Path.Combine("base", "Local"),
+                appData: Path.Combine("base", "Roaming"),
                 userProfile: home,
                 xdgConfigHome: Path.Combine("base", "Xdg"),
-                windowsSubdir,
-                osxSubdir,
-                unixSubdir);
+                "Drivers",
+                "drivers",
+                includeMacOsLegacyFallback: false);
 
-            Assert.Equal(Path.Combine(home, "Library", "Application Support", "ADBC", osxSubdir), result);
+            Assert.Equal(
+                new[] { Path.Combine(home, "Library", "Application Support", "ADBC", "Drivers") },
+                dirs);
+        }
+
+        [Fact]
+        public void MacOs_Profiles_ReturnsLibraryApplicationSupportThenLegacyDotConfig()
+        {
+            string home = Path.Combine("base", "Home");
+
+            IReadOnlyList<string> dirs = AdbcDriverManager.GetUserConfigDirectories(
+                isWindows: false,
+                isOsx: true,
+                localAppData: Path.Combine("base", "Local"),
+                appData: Path.Combine("base", "Roaming"),
+                userProfile: home,
+                xdgConfigHome: Path.Combine("base", "Xdg"),
+                "Profiles",
+                "profiles",
+                includeMacOsLegacyFallback: true);
+
+            Assert.Equal(
+                new[]
+                {
+                    Path.Combine(home, "Library", "Application Support", "ADBC", "Profiles"),
+                    Path.Combine(home, ".config", "adbc", "profiles"),
+                },
+                dirs);
         }
 
         [Theory]
@@ -87,67 +177,94 @@ namespace Apache.Arrow.Adbc.Tests.DriverManager
         [InlineData("")]
         public void MacOs_EmptyUserProfile_ReturnsEmpty(string? userProfile)
         {
-            string result = AdbcDriverManager.GetUserConfigSubdirectory(
-                isWindows: false,
-                isOsx: true,
-                localAppData: Path.Combine("base", "Local"),
-                userProfile: userProfile,
-                xdgConfigHome: Path.Combine("base", "Xdg"),
-                "Profiles",
-                "Profiles",
-                "profiles");
-
-            Assert.Equal(string.Empty, result);
+            Assert.Empty(
+                AdbcDriverManager.GetUserConfigDirectories(
+                    isWindows: false, isOsx: true, localAppData: Path.Combine("base", "Local"),
+                    appData: Path.Combine("base", "Roaming"), userProfile: userProfile,
+                    xdgConfigHome: Path.Combine("base", "Xdg"), "Profiles", "profiles", true));
         }
 
         [Theory]
-        [InlineData("Drivers", "Drivers", "drivers", null)]
-        [InlineData("Drivers", "Drivers", "drivers", "")]
-        [InlineData("Profiles", "Profiles", "profiles", null)]
-        [InlineData("Profiles", "Profiles", "profiles", "")]
-        public void Linux_XdgConfigHomeSet_UsesXdgConfigHome(
-            string windowsSubdir,
-            string osxSubdir,
+        [InlineData("Drivers", "drivers", false)]
+        [InlineData("Profiles", "profiles", true)]
+        public void Linux_XdgConfigHomeSet_ReturnsXdgThenLegacyDotConfig(
+            string titledSubdir,
             string unixSubdir,
-            string? userProfile)
+            bool includeMacOsLegacyFallback)
         {
             string xdg = Path.Combine("base", "xdg-config");
-            string result = AdbcDriverManager.GetUserConfigSubdirectory(
+            string home = Path.Combine("base", "home");
+
+            IReadOnlyList<string> dirs = AdbcDriverManager.GetUserConfigDirectories(
                 isWindows: false,
                 isOsx: false,
                 localAppData: Path.Combine("base", "Local"),
-                userProfile: userProfile,
+                appData: Path.Combine("base", "Roaming"),
+                userProfile: home,
                 xdgConfigHome: xdg,
-                windowsSubdir,
-                osxSubdir,
-                unixSubdir);
+                titledSubdir,
+                unixSubdir,
+                includeMacOsLegacyFallback);
 
-            Assert.Equal(Path.Combine(xdg, "adbc", unixSubdir), result);
+            Assert.Equal(
+                new[]
+                {
+                    Path.Combine(xdg, "adbc", unixSubdir),
+                    Path.Combine(home, ".config", "adbc", unixSubdir),
+                },
+                dirs);
         }
 
         [Theory]
-        [InlineData("Drivers", "Drivers", "drivers", null)]
-        [InlineData("Drivers", "Drivers", "drivers", "")]
-        [InlineData("Profiles", "Profiles", "profiles", null)]
-        [InlineData("Profiles", "Profiles", "profiles", "")]
-        public void Linux_XdgConfigHomeUnsetOrEmpty_FallsBackToDotConfig(
-            string windowsSubdir,
-            string osxSubdir,
-            string unixSubdir,
-            string? xdgConfigHome)
+        [InlineData(false)]
+        [InlineData(true)]
+        public void Linux_XdgConfigHomeMatchesDotConfig_Deduplicates(bool trailingSeparator)
         {
             string home = Path.Combine("base", "home");
-            string result = AdbcDriverManager.GetUserConfigSubdirectory(
+            string dotConfig = Path.Combine(home, ".config");
+            string xdg = trailingSeparator ? dotConfig + Path.DirectorySeparatorChar : dotConfig;
+
+            IReadOnlyList<string> dirs = AdbcDriverManager.GetUserConfigDirectories(
                 isWindows: false,
                 isOsx: false,
-                localAppData: Path.Combine("base", "Local"),
+                localAppData: null,
+                appData: null,
                 userProfile: home,
-                xdgConfigHome: xdgConfigHome,
-                windowsSubdir,
-                osxSubdir,
-                unixSubdir);
+                xdgConfigHome: xdg,
+                "Drivers",
+                "drivers",
+                includeMacOsLegacyFallback: false);
 
-            Assert.Equal(Path.Combine(home, ".config", "adbc", unixSubdir), result);
+            Assert.Single(dirs);
+            Assert.Equal(Path.Combine(home, ".config", "adbc", "drivers"), dirs[0]);
+        }
+
+        [Theory]
+        [InlineData(null)]
+        [InlineData("")]
+        public void Linux_XdgConfigHomeUnsetOrEmpty_ReturnsOnlyDotConfig(string? xdgConfigHome)
+        {
+            string home = Path.Combine("base", "home");
+
+            Assert.Equal(
+                new[] { Path.Combine(home, ".config", "adbc", "profiles") },
+                AdbcDriverManager.GetUserConfigDirectories(
+                    isWindows: false, isOsx: false, localAppData: null, appData: null,
+                    userProfile: home, xdgConfigHome: xdgConfigHome, "Profiles", "profiles", true));
+        }
+
+        [Theory]
+        [InlineData(null)]
+        [InlineData("")]
+        public void Linux_XdgConfigHomeSetWithEmptyUserProfile_ReturnsOnlyXdg(string? userProfile)
+        {
+            string xdg = Path.Combine("base", "xdg-config");
+
+            Assert.Equal(
+                new[] { Path.Combine(xdg, "adbc", "drivers") },
+                AdbcDriverManager.GetUserConfigDirectories(
+                    isWindows: false, isOsx: false, localAppData: null, appData: null,
+                    userProfile: userProfile, xdgConfigHome: xdg, "Drivers", "drivers", false));
         }
 
         [Theory]
@@ -155,47 +272,141 @@ namespace Apache.Arrow.Adbc.Tests.DriverManager
         [InlineData("", "")]
         public void Linux_EmptyXdgAndUserProfile_ReturnsEmpty(string? xdgConfigHome, string? userProfile)
         {
-            string result = AdbcDriverManager.GetUserConfigSubdirectory(
-                isWindows: false,
-                isOsx: false,
-                localAppData: Path.Combine("base", "Local"),
-                userProfile: userProfile,
-                xdgConfigHome: xdgConfigHome,
-                "Drivers",
-                "Drivers",
-                "drivers");
-
-            Assert.Equal(string.Empty, result);
+            Assert.Empty(
+                AdbcDriverManager.GetUserConfigDirectories(
+                    isWindows: false, isOsx: false, localAppData: Path.Combine("base", "Local"),
+                    appData: Path.Combine("base", "Roaming"), userProfile: userProfile,
+                    xdgConfigHome: xdgConfigHome, "Drivers", "drivers", false));
         }
 
         [Fact]
-        public void CurrentPlatform_MatchesSpec()
+        public void BuildSearchDirectories_PlacesUserFallbackAfterNewAndBeforeSystem()
         {
-            if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
-            {
-                string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-                string expectedDrivers = string.IsNullOrEmpty(localAppData)
-                    ? string.Empty
-                    : Path.Combine(localAppData, "ADBC", "Drivers");
-                string expectedProfiles = string.IsNullOrEmpty(localAppData)
-                    ? string.Empty
-                    : Path.Combine(localAppData, "ADBC", "Profiles");
+            string newUserDir = Path.Combine("base", "new-drivers");
+            string legacyUserDir = Path.Combine("base", "legacy-drivers");
 
-                Assert.Equal(expectedDrivers, AdbcDriverManager.GetUserDriverDirectory());
-                Assert.Equal(expectedProfiles, FilesystemProfileProvider.GetUserProfileDirectory());
+            List<string> dirs = AdbcDriverManager.BuildSearchDirectories(
+                AdbcLoadFlags.SearchUser | AdbcLoadFlags.SearchSystem,
+                additionalSearchPathList: null,
+                new[] { newUserDir, legacyUserDir }).ToList();
+
+            Assert.True(dirs.Count >= 2);
+            Assert.Equal(newUserDir, dirs[0]);
+            Assert.Equal(legacyUserDir, dirs[1]);
+            if (dirs.Count > 2)
+            {
+                Assert.NotEqual(newUserDir, dirs[2]);
+                Assert.NotEqual(legacyUserDir, dirs[2]);
             }
-            else if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
-            {
-                string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-                string expectedDrivers = string.IsNullOrEmpty(home)
-                    ? string.Empty
-                    : Path.Combine(home, "Library", "Application Support", "ADBC", "Drivers");
-                string expectedProfiles = string.IsNullOrEmpty(home)
-                    ? string.Empty
-                    : Path.Combine(home, "Library", "Application Support", "ADBC", "Profiles");
+        }
 
-                Assert.Equal(expectedDrivers, AdbcDriverManager.GetUserDriverDirectory());
-                Assert.Equal(expectedProfiles, FilesystemProfileProvider.GetUserProfileDirectory());
+        [Fact]
+        public void BuildSearchDirectories_WithoutSearchUser_ExcludesNewAndLegacyUserDirs()
+        {
+            string newUserDir = Path.Combine("base", "new-drivers");
+            string legacyUserDir = Path.Combine("base", "legacy-drivers");
+
+            List<string> dirs = AdbcDriverManager.BuildSearchDirectories(
+                AdbcLoadFlags.SearchSystem,
+                additionalSearchPathList: null,
+                new[] { newUserDir, legacyUserDir }).ToList();
+
+            Assert.DoesNotContain(newUserDir, dirs);
+            Assert.DoesNotContain(legacyUserDir, dirs);
+        }
+
+        [Fact]
+        public void ProfileProvider_NewDirectoryWinsOverLegacyFallback()
+        {
+            string newDir = CreateTempDir();
+            string legacyDir = CreateTempDir();
+
+            File.WriteAllText(Path.Combine(newDir, "sample.toml"), "profile_version = 1\ndriver = \"new_driver\"\n");
+            File.WriteAllText(Path.Combine(legacyDir, "sample.toml"), "profile_version = 1\ndriver = \"legacy_driver\"\n");
+
+            FilesystemProfileProvider provider = new FilesystemProfileProvider();
+            ConnectionProfile? profile = provider.GetProfile("sample", null, new[] { newDir, legacyDir });
+
+            Assert.NotNull(profile);
+            Assert.Equal("new_driver", profile!.DriverName);
+        }
+
+        [Fact]
+        public void ProfileProvider_FindsProfileOnlyInLegacyDirectory()
+        {
+            string newDir = CreateTempDir();
+            string legacyDir = CreateTempDir();
+
+            File.WriteAllText(Path.Combine(legacyDir, "legacy_only.toml"), "profile_version = 1\ndriver = \"legacy_driver\"\n");
+
+            FilesystemProfileProvider provider = new FilesystemProfileProvider();
+            ConnectionProfile? profile = provider.GetProfile("legacy_only", null, new[] { newDir, legacyDir });
+
+            Assert.NotNull(profile);
+            Assert.Equal("legacy_driver", profile!.DriverName);
+        }
+
+        [Fact]
+        public void FindLoadDriver_NewDirectoryWinsOverLegacyFallback()
+        {
+            string newDir = CreateTempDir();
+            string legacyDir = CreateTempDir();
+
+            WriteManagedManifest(newDir, "precedence_driver", typeof(FakeAdbcDriver));
+            WriteManagedManifest(legacyDir, "precedence_driver", typeof(FakeTypedAdbcDriver));
+
+            using AdbcDriver driver = AdbcDriverManager.FindLoadDriver(
+                "precedence_driver",
+                entrypoint: null,
+                AdbcLoadFlags.SearchUser,
+                additionalSearchPathList: null,
+                new[] { newDir, legacyDir });
+
+            Assert.Equal(typeof(FakeAdbcDriver).FullName, driver.GetType().FullName);
+        }
+
+        [Fact]
+        public void FindLoadDriver_FindsDriverOnlyInLegacyDirectory_RespectsSearchUserFlag()
+        {
+            string newDir = CreateTempDir();
+            string legacyDir = CreateTempDir();
+
+            WriteManagedManifest(legacyDir, "legacy_only_driver", typeof(FakeTypedAdbcDriver));
+
+            using (AdbcDriver driver = AdbcDriverManager.FindLoadDriver(
+                "legacy_only_driver",
+                entrypoint: null,
+                AdbcLoadFlags.SearchUser,
+                additionalSearchPathList: null,
+                new[] { newDir, legacyDir }))
+            {
+                Assert.Equal(typeof(FakeTypedAdbcDriver).FullName, driver.GetType().FullName);
+            }
+
+            AdbcException ex = Assert.Throws<AdbcException>(() =>
+                AdbcDriverManager.FindLoadDriver(
+                    "legacy_only_driver",
+                    entrypoint: null,
+                    AdbcLoadFlags.None,
+                    additionalSearchPathList: null,
+                    new[] { newDir, legacyDir }));
+            Assert.Equal(AdbcStatusCode.NotFound, ex.Status);
+        }
+
+        [Fact]
+        public void CurrentPlatform_EnvironmentWiring()
+        {
+            if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows) || RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
+            {
+                IReadOnlyList<string> driverDirs = AdbcDriverManager.GetUserDriverDirectories();
+                IReadOnlyList<string> profileDirs = AdbcDriverManager.GetUserProfileDirectories();
+
+                Assert.NotEmpty(driverDirs);
+                Assert.NotEmpty(profileDirs);
+                Assert.EndsWith("Drivers", driverDirs[0], StringComparison.OrdinalIgnoreCase);
+                Assert.Contains("adbc", driverDirs[0], StringComparison.OrdinalIgnoreCase);
+                Assert.EndsWith("Profiles", profileDirs[0], StringComparison.OrdinalIgnoreCase);
+                Assert.Contains("adbc", profileDirs[0], StringComparison.OrdinalIgnoreCase);
             }
             else
             {
@@ -204,20 +415,12 @@ namespace Apache.Arrow.Adbc.Tests.DriverManager
                 {
                     string customXdg = Path.Combine(Path.GetTempPath(), "adbc-xdg-test");
                     Environment.SetEnvironmentVariable("XDG_CONFIG_HOME", customXdg);
-                    Assert.Equal(Path.Combine(customXdg, "adbc", "drivers"), AdbcDriverManager.GetUserDriverDirectory());
-                    Assert.Equal(Path.Combine(customXdg, "adbc", "profiles"), FilesystemProfileProvider.GetUserProfileDirectory());
 
-                    Environment.SetEnvironmentVariable("XDG_CONFIG_HOME", string.Empty);
-                    string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-                    string expectedDrivers = string.IsNullOrEmpty(home)
-                        ? string.Empty
-                        : Path.Combine(home, ".config", "adbc", "drivers");
-                    string expectedProfiles = string.IsNullOrEmpty(home)
-                        ? string.Empty
-                        : Path.Combine(home, ".config", "adbc", "profiles");
+                    IReadOnlyList<string> driverDirs = AdbcDriverManager.GetUserDriverDirectories();
+                    IReadOnlyList<string> profileDirs = AdbcDriverManager.GetUserProfileDirectories();
 
-                    Assert.Equal(expectedDrivers, AdbcDriverManager.GetUserDriverDirectory());
-                    Assert.Equal(expectedProfiles, FilesystemProfileProvider.GetUserProfileDirectory());
+                    Assert.Equal(Path.Combine(customXdg, "adbc", "drivers"), driverDirs[0]);
+                    Assert.Equal(Path.Combine(customXdg, "adbc", "profiles"), profileDirs[0]);
                 }
                 finally
                 {

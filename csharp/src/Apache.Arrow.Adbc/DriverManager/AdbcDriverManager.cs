@@ -232,7 +232,15 @@ namespace Apache.Arrow.Adbc.DriverManager
             string driverName,
             string? entrypoint = null,
             AdbcLoadFlags loadOptions = AdbcLoadFlags.Default,
-            string? additionalSearchPathList = null)
+            string? additionalSearchPathList = null) =>
+            FindLoadDriver(driverName, entrypoint, loadOptions, additionalSearchPathList, GetUserDriverDirectories());
+
+        internal static AdbcDriver FindLoadDriver(
+            string driverName,
+            string? entrypoint,
+            AdbcLoadFlags loadOptions,
+            string? additionalSearchPathList,
+            IEnumerable<string> userDriverDirectories)
         {
             if (string.IsNullOrEmpty(driverName))
                 throw new ArgumentException("Driver name must not be null or empty.", nameof(driverName));
@@ -260,7 +268,7 @@ namespace Apache.Arrow.Adbc.DriverManager
             }
 
             // Bareword – search configured directories.
-            foreach (string dir in BuildSearchDirectories(loadOptions, additionalSearchPathList))
+            foreach (string dir in BuildSearchDirectories(loadOptions, additionalSearchPathList, userDriverDirectories))
             {
                 AdbcDriver? found = TryLoadFromDirectory(dir, driverName, entrypoint);
                 if (found != null)
@@ -1046,9 +1054,10 @@ namespace Apache.Arrow.Adbc.DriverManager
             return null;
         }
 
-        private static IEnumerable<string> BuildSearchDirectories(
+        internal static IEnumerable<string> BuildSearchDirectories(
             AdbcLoadFlags flags,
-            string? additionalSearchPathList)
+            string? additionalSearchPathList,
+            IEnumerable<string>? userDriverDirectories = null)
         {
             // 1. Caller-supplied additional paths
             if (!string.IsNullOrEmpty(additionalSearchPathList))
@@ -1068,12 +1077,14 @@ namespace Apache.Arrow.Adbc.DriverManager
                 }
             }
 
-            // 3. User-level directory
+            // 3. User-level directory (including temporary deprecated fallback)
             if (flags.HasFlag(AdbcLoadFlags.SearchUser))
             {
-                string userDir = GetUserDriverDirectory();
-                if (!string.IsNullOrEmpty(userDir))
-                    yield return userDir;
+                foreach (string userDir in userDriverDirectories ?? GetUserDriverDirectories())
+                {
+                    if (!string.IsNullOrEmpty(userDir))
+                        yield return userDir;
+                }
             }
 
             // 4. System-level directory
@@ -1094,52 +1105,83 @@ namespace Apache.Arrow.Adbc.DriverManager
             return new[] { ".so", ".dylib" };
         }
 
-        internal static string GetUserDriverDirectory() =>
-            GetUserConfigSubdirectory("Drivers", "Drivers", "drivers");
+        internal static IReadOnlyList<string> GetUserDriverDirectories() =>
+            GetUserConfigDirectories("Drivers", "drivers", includeMacOsLegacyFallback: false);
 
-        internal static string GetUserProfileDirectory() =>
-            GetUserConfigSubdirectory("Profiles", "Profiles", "profiles");
+        internal static IReadOnlyList<string> GetUserProfileDirectories() =>
+            GetUserConfigDirectories("Profiles", "profiles", includeMacOsLegacyFallback: true);
 
-        internal static string GetUserConfigSubdirectory(string windowsSubdir, string osxSubdir, string unixSubdir) =>
-            GetUserConfigSubdirectory(
+        internal static IReadOnlyList<string> GetUserConfigDirectories(
+            string titledSubdir,
+            string unixSubdir,
+            bool includeMacOsLegacyFallback) =>
+            GetUserConfigDirectories(
                 RuntimeInformation.IsOSPlatform(OSPlatform.Windows),
                 RuntimeInformation.IsOSPlatform(OSPlatform.OSX),
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
                 Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
                 Environment.GetEnvironmentVariable("XDG_CONFIG_HOME"),
-                windowsSubdir,
-                osxSubdir,
-                unixSubdir);
+                titledSubdir,
+                unixSubdir,
+                includeMacOsLegacyFallback);
 
-        internal static string GetUserConfigSubdirectory(
+        internal static IReadOnlyList<string> GetUserConfigDirectories(
             bool isWindows,
             bool isOsx,
             string? localAppData,
+            string? appData,
             string? userProfile,
             string? xdgConfigHome,
-            string windowsSubdir,
-            string osxSubdir,
-            string unixSubdir)
+            string titledSubdir,
+            string unixSubdir,
+            bool includeMacOsLegacyFallback)
         {
+            List<string> directories = new List<string>(2);
+            HashSet<string> seen = new HashSet<string>(isWindows ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+
+            void AddDirectory(string path)
+            {
+                if (string.IsNullOrEmpty(path))
+                    return;
+                string trimmed = path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                string key = trimmed.Length > 0 ? trimmed : path;
+                if (seen.Add(key))
+                    directories.Add(path);
+            }
+
             if (isWindows)
             {
-                return string.IsNullOrEmpty(localAppData)
-                    ? string.Empty
-                    : Path.Combine(localAppData!, "ADBC", windowsSubdir);
+                if (!string.IsNullOrEmpty(localAppData))
+                    AddDirectory(Path.Combine(localAppData!, "ADBC", titledSubdir));
+
+                // Deprecated: temporary fallback to the pre-1.0 Windows user directory.
+                if (!string.IsNullOrEmpty(appData))
+                    AddDirectory(Path.Combine(appData!, "adbc", unixSubdir));
             }
-            if (isOsx)
+            else if (isOsx)
             {
-                return string.IsNullOrEmpty(userProfile)
-                    ? string.Empty
-                    : Path.Combine(userProfile!, "Library", "Application Support", "ADBC", osxSubdir);
+                if (!string.IsNullOrEmpty(userProfile))
+                {
+                    AddDirectory(Path.Combine(userProfile!, "Library", "Application Support", "ADBC", titledSubdir));
+
+                    // Deprecated: temporary fallback to the pre-1.0 macOS profile directory.
+                    if (includeMacOsLegacyFallback)
+                        AddDirectory(Path.Combine(userProfile!, ".config", "adbc", unixSubdir));
+                }
             }
-            if (!string.IsNullOrEmpty(xdgConfigHome))
+            else
             {
-                return Path.Combine(xdgConfigHome!, "adbc", unixSubdir);
+                if (!string.IsNullOrEmpty(xdgConfigHome))
+                    AddDirectory(Path.Combine(xdgConfigHome!, "adbc", unixSubdir));
+
+                // Default per the ADBC spec when XDG_CONFIG_HOME is unset or empty;
+                // deprecated temporary fallback when XDG_CONFIG_HOME points elsewhere.
+                if (!string.IsNullOrEmpty(userProfile))
+                    AddDirectory(Path.Combine(userProfile!, ".config", "adbc", unixSubdir));
             }
-            return string.IsNullOrEmpty(userProfile)
-                ? string.Empty
-                : Path.Combine(userProfile!, ".config", "adbc", unixSubdir);
+
+            return directories;
         }
 
         private static string GetSystemDriverDirectory()
