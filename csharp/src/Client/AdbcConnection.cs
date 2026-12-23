@@ -21,6 +21,7 @@ using System.Data;
 using System.Data.Common;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq;
+using System.Runtime.ExceptionServices;
 using Apache.Arrow.Ipc;
 using Apache.Arrow.Types;
 using GetObjectsDepth = Apache.Arrow.Adbc.AdbcConnection.GetObjectsDepth;
@@ -178,12 +179,17 @@ namespace Apache.Arrow.Adbc.Client
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing)
+            try
             {
-                CloseInternal();
+                if (disposing)
+                {
+                    CloseInternal(suppressRollbackException: true);
+                }
             }
-
-            base.Dispose(disposing);
+            finally
+            {
+                base.Dispose(disposing);
+            }
         }
 
         public override void Open()
@@ -225,20 +231,28 @@ namespace Apache.Arrow.Adbc.Client
 
         public override void Close()
         {
-            CloseInternal();
+            CloseInternal(suppressRollbackException: false);
         }
 
-        private void CloseInternal()
+        private void CloseInternal(bool suppressRollbackException)
         {
             Adbc.AdbcConnection? connection = this.adbcConnectionInternal;
             AdbcDatabase? database = this.adbcDatabase;
             bool disposeDatabase = this.ownsDatabase;
+            ExceptionDispatchInfo? firstException = null;
 
             try
             {
                 if (this.currentTransaction != null)
                 {
                     this.currentTransaction.Rollback();
+                }
+            }
+            catch (Exception ex)
+            {
+                if (!suppressRollbackException)
+                {
+                    firstException = ExceptionDispatchInfo.Capture(ex);
                 }
             }
             finally
@@ -252,14 +266,33 @@ namespace Apache.Arrow.Adbc.Client
                 {
                     connection?.Dispose();
                 }
+                catch (Exception ex)
+                {
+                    if (firstException == null)
+                    {
+                        firstException = ExceptionDispatchInfo.Capture(ex);
+                    }
+                }
                 finally
                 {
                     if (disposeDatabase)
                     {
-                        database?.Dispose();
+                        try
+                        {
+                            database?.Dispose();
+                        }
+                        catch (Exception ex)
+                        {
+                            if (firstException == null)
+                            {
+                                firstException = ExceptionDispatchInfo.Capture(ex);
+                            }
+                        }
                     }
                 }
             }
+
+            firstException?.Throw();
         }
 
         public override ConnectionState State
