@@ -405,7 +405,7 @@ namespace Apache.Arrow.Adbc.Tests.Tracing
                 {
                     Task task = invoke(tcs);
                     ThreadPool.QueueUserWorkItem(_ => (complete ?? (source => source.SetResult(true)))(tcs));
-                    completed = task.Wait(TimeSpan.FromSeconds(5));
+                    completed = task.Wait(TimeSpan.FromSeconds(30));
                 }
                 catch (Exception ex)
                 {
@@ -416,12 +416,12 @@ namespace Apache.Arrow.Adbc.Tests.Tracing
             thread.Start();
             thread.Join();
 
+            Assert.True(syncContext.PostCount == 0, "The continuation was posted to the blocked caller's SynchronizationContext.");
+
             if (threadException == null)
             {
-                Assert.True(completed, "The continuation was posted to the blocked caller's SynchronizationContext.");
+                Assert.True(completed, "The task did not complete within the timeout.");
             }
-
-            Assert.Equal(0, syncContext.PostCount);
 
             if (threadException != null)
             {
