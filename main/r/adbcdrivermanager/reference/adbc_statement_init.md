@@ -63,15 +63,15 @@ An object of class 'adbc_statement'
 db <- adbc_database_init(adbc_driver_void())
 con <- adbc_connection_init(db)
 adbc_statement_init(con)
-#> <adbc_statement at 0x55cffc21a820> 
+#> <adbc_statement at 0x55e5abb3d0c0> 
 #> List of 1
-#>  $ connection:<adbc_connection at 0x55d001e1a9b0> 
+#>  $ connection:<adbc_connection at 0x55e5abc27390> 
 #> List of 1
-#>   ..$ database:<adbc_database at 0x55d002380da0> 
+#>   ..$ database:<adbc_database at 0x55e5abe39ca0> 
 #> List of 1
 #>   .. ..$ driver:<adbc_driver_void> List of 4
 #>   .. .. ..$ load_flags      : int 15
-#>   .. .. ..$ driver_init_func:Class 'adbc_driver_init_func' <pointer: 0x7f8e9da839e0> 
+#>   .. .. ..$ driver_init_func:Class 'adbc_driver_init_func' <pointer: 0x7f0cfd82f9e0> 
 #>   .. .. ..$ .child_count    : int 0
 #>   .. .. ..$ version         : int 1001000
 ```
