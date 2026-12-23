@@ -879,110 +879,86 @@ func (suite *StatementTests) TestSubstrait() {
 	suite.Equal(adbc.StatusNotImplemented, adbcError.Code)
 }
 
-func (suite *StatementTests) TestStagedBindClearedOnReconfigureAndPrepareError() {
-	// Regression checks for staged-bind cleanup: switching queries or hitting an
-	// implicit Prepare error must release the staged bind immediately so later
-	// unparameterized queries return a single row instead of repeating per bound row.
-	alloc := memory.NewCheckedAllocator(memory.DefaultAllocator)
-	defer alloc.AssertSize(suite.T(), 0)
-
-	schema := arrow.NewSchema([]arrow.Field{{Name: "a", Type: arrow.PrimitiveTypes.Int64}}, nil)
-	makeTwoRowBatch := func() arrow.RecordBatch {
-		bldr := array.NewRecordBuilder(alloc, schema)
-		defer bldr.Release()
-		bldr.Field(0).(*array.Int64Builder).AppendValues([]int64{1, 2}, nil)
-		return bldr.NewRecordBatch()
-	}
-	assertSingleSeven := func() {
-		rdr, _, err := suite.Stmt.ExecuteQuery(suite.ctx)
-		suite.Require().NoError(err)
-		defer rdr.Release()
-
-		var got []int64
-		for rdr.Next() {
-			col := rdr.RecordBatch().Column(0).(*array.Int64)
-			for i := 0; i < col.Len(); i++ {
-				got = append(got, col.Value(i))
-			}
-		}
-		suite.Require().NoError(rdr.Err())
-		suite.Equal([]int64{7}, got)
-	}
-
-	suite.Run("ImplicitPrepareError", func() {
-		batch := makeTwoRowBatch()
-		suite.Require().NoError(suite.Stmt.SetSqlQuery("SELECT FROM"))
-		suite.Require().NoError(suite.Stmt.Bind(suite.ctx, batch))
-		batch.Release()
-
-		_, _, err := suite.Stmt.ExecuteQuery(suite.ctx)
-		suite.Require().Error(err)
-		alloc.AssertSize(suite.T(), 0)
-
-		suite.Require().NoError(suite.Stmt.SetSqlQuery("SELECT 7"))
-		assertSingleSeven()
-	})
-
-	suite.Run("SwitchSqlQuery", func() {
-		batch := makeTwoRowBatch()
-		suite.Require().NoError(suite.Stmt.SetSqlQuery("SELECT ?"))
-		suite.Require().NoError(suite.Stmt.Bind(suite.ctx, batch))
-		batch.Release()
-
-		suite.Require().NoError(suite.Stmt.SetSqlQuery("SELECT 7"))
-		alloc.AssertSize(suite.T(), 0)
-		assertSingleSeven()
-	})
-
-	suite.Run("SwitchFromIngestTargetToSqlQuery", func() {
-		batch := makeTwoRowBatch()
-		suite.Require().NoError(suite.Stmt.SetOption(adbc.OptionKeyIngestTargetTable, "unused_table"))
-		suite.Require().NoError(suite.Stmt.Bind(suite.ctx, batch))
-		batch.Release()
-
-		suite.Require().NoError(suite.Stmt.SetSqlQuery("SELECT 7"))
-		alloc.AssertSize(suite.T(), 0)
-		assertSingleSeven()
-	})
-}
-
-func (suite *StatementTests) TestBindWithoutPrepareExecuteUpdateInTransaction() {
-	// Implicitly prepared ExecuteUpdate must close its temporary server handle on
-	// return so committing a transaction does not leave a stale closed handle on
-	// the statement for subsequent bound updates.
-	const tableName = "bind_without_prepare_txn_update"
-	suite.Require().NoError(suite.Quirks.DropTable(suite.Cnxn, tableName))
-	defer func() {
-		suite.NoError(suite.Quirks.DropTable(suite.Cnxn, tableName))
-	}()
-
-	suite.Require().NoError(suite.Stmt.SetSqlQuery("CREATE TABLE " + tableName + " (k INTEGER, v TEXT)"))
-	_, err := suite.Stmt.ExecuteUpdate(suite.ctx)
-	suite.Require().NoError(err)
-
-	suite.Require().NoError(suite.Cnxn.(adbc.PostInitOptions).SetOption(adbc.OptionKeyAutoCommit, adbc.OptionValueDisabled))
-	defer func() {
-		suite.NoError(suite.Cnxn.(adbc.PostInitOptions).SetOption(adbc.OptionKeyAutoCommit, adbc.OptionValueEnabled))
-	}()
-
-	alloc := memory.NewCheckedAllocator(memory.DefaultAllocator)
-	defer alloc.AssertSize(suite.T(), 0)
-
+func makeKVBatch(alloc memory.Allocator, keys []int64, vals []string) arrow.RecordBatch {
 	schema := arrow.NewSchema([]arrow.Field{
 		{Name: "k", Type: arrow.PrimitiveTypes.Int64},
 		{Name: "v", Type: arrow.BinaryTypes.String},
 	}, nil)
-	makeBatch := func(k int64, v string) arrow.RecordBatch {
-		bldr := array.NewRecordBuilder(alloc, schema)
-		defer bldr.Release()
-		bldr.Field(0).(*array.Int64Builder).Append(k)
-		bldr.Field(1).(*array.StringBuilder).Append(v)
-		return bldr.NewRecordBatch()
+	bldr := array.NewRecordBuilder(alloc, schema)
+	defer bldr.Release()
+	bldr.Field(0).(*array.Int64Builder).AppendValues(keys, nil)
+	bldr.Field(1).(*array.StringBuilder).AppendValues(vals, nil)
+	return bldr.NewRecordBatch()
+}
+
+func (suite *StatementTests) execQueryInt64s() []int64 {
+	suite.T().Helper()
+	rdr, _, err := suite.Stmt.ExecuteQuery(suite.ctx)
+	suite.Require().NoError(err)
+	return readAllInt64(suite.T(), rdr)
+}
+
+func (suite *StatementTests) createKVTable(tableName string) func() {
+	suite.T().Helper()
+	suite.Require().NoError(suite.Quirks.DropTable(suite.Cnxn, tableName))
+	suite.Require().NoError(suite.Stmt.SetSqlQuery("CREATE TABLE " + tableName + " (k INTEGER, v TEXT)"))
+	_, err := suite.Stmt.ExecuteUpdate(suite.ctx)
+	suite.Require().NoError(err)
+	return func() {
+		suite.NoError(suite.Quirks.DropTable(suite.Cnxn, tableName))
 	}
+}
+
+func (suite *StatementTests) TestStagedBindClearedOnReconfigureAndPrepareError() {
+	alloc := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer alloc.AssertSize(suite.T(), 0)
+
+	cases := []struct {
+		name          string
+		configure     func() error
+		expectExecErr bool
+	}{
+		{name: "ImplicitPrepareError", configure: func() error { return suite.Stmt.SetSqlQuery("SELECT FROM") }, expectExecErr: true},
+		{name: "SwitchSqlQuery", configure: func() error { return suite.Stmt.SetSqlQuery("SELECT ?") }},
+		{name: "SwitchFromIngestTargetToSqlQuery", configure: func() error { return suite.Stmt.SetOption(adbc.OptionKeyIngestTargetTable, "unused_table") }},
+	}
+
+	for _, tc := range cases {
+		suite.Run(tc.name, func() {
+			batch := makeInt64Batch(alloc, 1, 2)
+			suite.Require().NoError(tc.configure())
+			suite.Require().NoError(suite.Stmt.Bind(suite.ctx, batch))
+			batch.Release()
+
+			if tc.expectExecErr {
+				_, _, err := suite.Stmt.ExecuteQuery(suite.ctx)
+				suite.Require().Error(err)
+				alloc.AssertSize(suite.T(), 0)
+			}
+
+			suite.Require().NoError(suite.Stmt.SetSqlQuery("SELECT 7"))
+			alloc.AssertSize(suite.T(), 0)
+			suite.Equal([]int64{7}, suite.execQueryInt64s())
+		})
+	}
+}
+
+func (suite *StatementTests) TestBindWithoutPrepareExecuteUpdateInTransaction() {
+	const tableName = "bind_without_prepare_txn_update"
+	defer suite.createKVTable(tableName)()
+
+	cnxnOpts := suite.Cnxn.(adbc.PostInitOptions)
+	suite.Require().NoError(cnxnOpts.SetOption(adbc.OptionKeyAutoCommit, adbc.OptionValueDisabled))
+	defer func() {
+		suite.NoError(cnxnOpts.SetOption(adbc.OptionKeyAutoCommit, adbc.OptionValueEnabled))
+	}()
+
+	alloc := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer alloc.AssertSize(suite.T(), 0)
 
 	suite.Require().NoError(suite.Stmt.SetSqlQuery("INSERT INTO " + tableName + " (k, v) VALUES (?, ?)"))
 
-	batch1 := makeBatch(1, "one")
+	batch1 := makeKVBatch(alloc, []int64{1}, []string{"one"})
 	suite.Require().NoError(suite.Stmt.Bind(suite.ctx, batch1))
 	batch1.Release()
 	n, err := suite.Stmt.ExecuteUpdate(suite.ctx)
@@ -998,8 +974,7 @@ func (suite *StatementTests) TestBindWithoutPrepareExecuteUpdateInTransaction() 
 
 	suite.Require().NoError(suite.Cnxn.Commit(suite.ctx))
 
-	// Reusing the same statement in the next transaction must succeed.
-	batch2 := makeBatch(2, "two")
+	batch2 := makeKVBatch(alloc, []int64{2}, []string{"two"})
 	suite.Require().NoError(suite.Stmt.Bind(suite.ctx, batch2))
 	batch2.Release()
 	n, err = suite.Stmt.ExecuteUpdate(suite.ctx)
@@ -1008,16 +983,8 @@ func (suite *StatementTests) TestBindWithoutPrepareExecuteUpdateInTransaction() 
 	alloc.AssertSize(suite.T(), 0)
 
 	suite.Require().NoError(suite.Cnxn.Commit(suite.ctx))
-
 	suite.Require().NoError(suite.Stmt.SetSqlQuery("SELECT count(*) FROM " + tableName))
-	rdr, _, err := suite.Stmt.ExecuteQuery(suite.ctx)
-	suite.Require().NoError(err)
-	defer rdr.Release()
-
-	suite.Require().True(rdr.Next())
-	suite.EqualValues(2, rdr.RecordBatch().Column(0).(*array.Int64).Value(0))
-	suite.False(rdr.Next())
-	suite.Require().NoError(rdr.Err())
+	suite.Equal([]int64{2}, suite.execQueryInt64s())
 }
 
 func (suite *StatementTests) TestBindWithoutPrepareExecuteQuery() {
@@ -1053,72 +1020,29 @@ func (suite *StatementTests) TestBindWithoutPrepareExecuteQuery() {
 
 	// Reusing the statement for a plain unparameterized query must not retain the prior bind.
 	suite.Require().NoError(suite.Stmt.SetSqlQuery("SELECT 7"))
-	rdr2, _, err := suite.Stmt.ExecuteQuery(suite.ctx)
-	suite.Require().NoError(err)
-	defer rdr2.Release()
-
-	suite.Require().True(rdr2.Next())
-	suite.EqualValues(7, rdr2.RecordBatch().Column(0).(*array.Int64).Value(0))
-	suite.False(rdr2.Next())
-	suite.Require().NoError(rdr2.Err())
+	suite.Equal([]int64{7}, suite.execQueryInt64s())
 }
 
 func (suite *StatementTests) TestBindStreamWithoutPrepareExecuteQuery() {
-	schema := arrow.NewSchema([]arrow.Field{
-		{Name: "v", Type: arrow.PrimitiveTypes.Int64},
-	}, nil)
-
-	bldr := array.NewRecordBuilder(suite.Quirks.Alloc(), schema)
-	defer bldr.Release()
-	bldr.Field(0).(*array.Int64Builder).AppendValues([]int64{10, 20}, nil)
-	rec1 := bldr.NewRecordBatch()
+	rec1 := makeInt64Batch(suite.Quirks.Alloc(), 10, 20)
 	defer rec1.Release()
-	bldr.Field(0).(*array.Int64Builder).AppendValues([]int64{30}, nil)
-	rec2 := bldr.NewRecordBatch()
+	rec2 := makeInt64Batch(suite.Quirks.Alloc(), 30)
 	defer rec2.Release()
 
-	stream, err := array.NewRecordReader(schema, []arrow.RecordBatch{rec1, rec2})
+	stream, err := array.NewRecordReader(rec1.Schema(), []arrow.RecordBatch{rec1, rec2})
 	suite.Require().NoError(err)
 	defer stream.Release()
 
 	suite.Require().NoError(suite.Stmt.SetSqlQuery("SELECT ?"))
 	suite.Require().NoError(suite.Stmt.BindStream(suite.ctx, stream))
-
-	rdr, _, err := suite.Stmt.ExecuteQuery(suite.ctx)
-	suite.Require().NoError(err)
-	defer rdr.Release()
-
-	var got []int64
-	for rdr.Next() {
-		col := rdr.RecordBatch().Column(0).(*array.Int64)
-		for i := 0; i < col.Len(); i++ {
-			got = append(got, col.Value(i))
-		}
-	}
-	suite.Require().NoError(rdr.Err())
-	suite.Equal([]int64{10, 20, 30}, got)
+	suite.Equal([]int64{10, 20, 30}, suite.execQueryInt64s())
 }
 
 func (suite *StatementTests) TestBindWithoutPrepareExecuteUpdate() {
 	const tableName = "bind_without_prepare_update"
-	suite.Require().NoError(suite.Quirks.DropTable(suite.Cnxn, tableName))
-	defer func() {
-		suite.NoError(suite.Quirks.DropTable(suite.Cnxn, tableName))
-	}()
+	defer suite.createKVTable(tableName)()
 
-	suite.Require().NoError(suite.Stmt.SetSqlQuery("CREATE TABLE " + tableName + " (k INTEGER, v TEXT)"))
-	_, err := suite.Stmt.ExecuteUpdate(suite.ctx)
-	suite.Require().NoError(err)
-
-	schema := arrow.NewSchema([]arrow.Field{
-		{Name: "k", Type: arrow.PrimitiveTypes.Int64},
-		{Name: "v", Type: arrow.BinaryTypes.String},
-	}, nil)
-	bldr := array.NewRecordBuilder(suite.Quirks.Alloc(), schema)
-	defer bldr.Release()
-	bldr.Field(0).(*array.Int64Builder).AppendValues([]int64{1, 2}, nil)
-	bldr.Field(1).(*array.StringBuilder).AppendValues([]string{"one", "two"}, nil)
-	batch := bldr.NewRecordBatch()
+	batch := makeKVBatch(suite.Quirks.Alloc(), []int64{1, 2}, []string{"one", "two"})
 	defer batch.Release()
 
 	suite.Require().NoError(suite.Stmt.SetSqlQuery("INSERT INTO " + tableName + " (k, v) VALUES (?, ?)"))
@@ -1127,13 +1051,9 @@ func (suite *StatementTests) TestBindWithoutPrepareExecuteUpdate() {
 	suite.Require().NoError(err)
 	suite.EqualValues(2, n)
 
-	// BindStream without Prepare on a fresh SQL query.
-	bldr.Field(0).(*array.Int64Builder).AppendValues([]int64{3}, nil)
-	bldr.Field(1).(*array.StringBuilder).AppendValues([]string{"three"}, nil)
-	batch2 := bldr.NewRecordBatch()
+	batch2 := makeKVBatch(suite.Quirks.Alloc(), []int64{3}, []string{"three"})
 	defer batch2.Release()
-
-	stream, err := array.NewRecordReader(schema, []arrow.RecordBatch{batch2})
+	stream, err := array.NewRecordReader(batch2.Schema(), []arrow.RecordBatch{batch2})
 	suite.Require().NoError(err)
 	defer stream.Release()
 
@@ -1144,83 +1064,37 @@ func (suite *StatementTests) TestBindWithoutPrepareExecuteUpdate() {
 	suite.EqualValues(1, n)
 
 	suite.Require().NoError(suite.Stmt.SetSqlQuery("SELECT count(*) FROM " + tableName))
-	rdr, _, err := suite.Stmt.ExecuteQuery(suite.ctx)
-	suite.Require().NoError(err)
-	defer rdr.Release()
-
-	suite.Require().True(rdr.Next())
-	suite.EqualValues(3, rdr.RecordBatch().Column(0).(*array.Int64).Value(0))
-	suite.False(rdr.Next())
-	suite.Require().NoError(rdr.Err())
+	suite.Equal([]int64{3}, suite.execQueryInt64s())
 }
 
 func (suite *StatementTests) TestBindBeforePrepare() {
-	schema := arrow.NewSchema([]arrow.Field{
-		{Name: "v", Type: arrow.PrimitiveTypes.Int64},
-	}, nil)
-
-	bldr := array.NewRecordBuilder(suite.Quirks.Alloc(), schema)
-	defer bldr.Release()
-	bldr.Field(0).(*array.Int64Builder).AppendValues([]int64{99}, nil)
-	batch := bldr.NewRecordBatch()
+	batch := makeInt64Batch(suite.Quirks.Alloc(), 99)
 	defer batch.Release()
 
-	// Bind before Prepare must transfer staged parameters into the prepared statement.
+	// Bind before Prepare transfers staged parameters; repeating Prepare is a no-op.
 	suite.Require().NoError(suite.Stmt.SetSqlQuery("SELECT ?"))
 	suite.Require().NoError(suite.Stmt.Bind(suite.ctx, batch))
 	suite.Require().NoError(suite.Stmt.Prepare(suite.ctx))
-	// Calling Prepare again while already prepared must be a no-op and keep bound values.
 	suite.Require().NoError(suite.Stmt.Prepare(suite.ctx))
+	suite.Equal([]int64{99}, suite.execQueryInt64s())
 
-	rdr, _, err := suite.Stmt.ExecuteQuery(suite.ctx)
-	suite.Require().NoError(err)
-	defer rdr.Release()
-
-	suite.Require().True(rdr.Next())
-	suite.EqualValues(99, rdr.RecordBatch().Column(0).(*array.Int64).Value(0))
-	suite.False(rdr.Next())
-	suite.Require().NoError(rdr.Err())
-
-	// BindStream before Prepare must transfer the staged stream into the prepared statement.
-	bldr.Field(0).(*array.Int64Builder).AppendValues([]int64{101, 102}, nil)
-	batch2 := bldr.NewRecordBatch()
+	batch2 := makeInt64Batch(suite.Quirks.Alloc(), 101, 102)
 	defer batch2.Release()
-
-	stream, err := array.NewRecordReader(schema, []arrow.RecordBatch{batch2})
+	stream, err := array.NewRecordReader(batch2.Schema(), []arrow.RecordBatch{batch2})
 	suite.Require().NoError(err)
 	defer stream.Release()
 
 	suite.Require().NoError(suite.Stmt.SetSqlQuery("SELECT ?"))
 	suite.Require().NoError(suite.Stmt.BindStream(suite.ctx, stream))
 	suite.Require().NoError(suite.Stmt.Prepare(suite.ctx))
-
-	rdr2, _, err := suite.Stmt.ExecuteQuery(suite.ctx)
-	suite.Require().NoError(err)
-	defer rdr2.Release()
-
-	var got []int64
-	for rdr2.Next() {
-		col := rdr2.RecordBatch().Column(0).(*array.Int64)
-		for i := 0; i < col.Len(); i++ {
-			got = append(got, col.Value(i))
-		}
-	}
-	suite.Require().NoError(rdr2.Err())
-	suite.Equal([]int64{101, 102}, got)
+	suite.Equal([]int64{101, 102}, suite.execQueryInt64s())
 
 	// Unbinding a prepared statement with nil stream must not panic.
 	suite.Require().NoError(suite.Stmt.BindStream(suite.ctx, nil))
 }
 
 func (suite *StatementTests) TestBindWithoutPrepareExecutePartitions() {
-	schema := arrow.NewSchema([]arrow.Field{
-		{Name: "v", Type: arrow.PrimitiveTypes.Int64},
-	}, nil)
-
-	bldr := array.NewRecordBuilder(suite.Quirks.Alloc(), schema)
-	defer bldr.Release()
-	bldr.Field(0).(*array.Int64Builder).AppendValues([]int64{123}, nil)
-	batch := bldr.NewRecordBatch()
+	batch := makeInt64Batch(suite.Quirks.Alloc(), 123)
 	defer batch.Release()
 
 	suite.Require().NoError(suite.Stmt.SetSqlQuery("SELECT ?"))
@@ -1232,12 +1106,7 @@ func (suite *StatementTests) TestBindWithoutPrepareExecutePartitions() {
 
 	rdr, err := suite.Cnxn.ReadPartition(suite.ctx, partitions.PartitionIDs[0])
 	suite.Require().NoError(err)
-	defer rdr.Release()
-
-	suite.Require().True(rdr.Next())
-	suite.EqualValues(123, rdr.RecordBatch().Column(0).(*array.Int64).Value(0))
-	suite.False(rdr.Next())
-	suite.Require().NoError(rdr.Err())
+	suite.Equal([]int64{123}, readAllInt64(suite.T(), rdr))
 }
 
 func (suite *StatementTests) TestUnknownOption() {

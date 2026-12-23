@@ -93,7 +93,8 @@ func TestImplicitCloseContextBounds(t *testing.T) {
 
 type blockingCloseServer struct {
 	flightsql.BaseServer
-	closeCalled atomic.Bool
+	closeCalled      atomic.Bool
+	closeHadDeadline atomic.Bool
 }
 
 func (srv *blockingCloseServer) CreatePreparedStatement(_ context.Context, _ flightsql.ActionCreatePreparedStatementRequest) (flightsql.ActionCreatePreparedStatementResult, error) {
@@ -107,17 +108,13 @@ func (srv *blockingCloseServer) DoPutPreparedStatementQuery(ctx context.Context,
 
 func (srv *blockingCloseServer) ClosePreparedStatement(ctx context.Context, _ flightsql.ActionClosePreparedStatementRequest) error {
 	srv.closeCalled.Store(true)
+	_, hasDeadline := ctx.Deadline()
+	srv.closeHadDeadline.Store(hasDeadline)
 	<-ctx.Done()
 	return ctx.Err()
 }
 
-func TestCancelledQueryCloseBoundedByDefaultTimeout(t *testing.T) {
-	origTimeout := defaultImplicitCloseTimeout
-	defaultImplicitCloseTimeout = 100 * time.Millisecond
-	t.Cleanup(func() {
-		defaultImplicitCloseTimeout = origTimeout
-	})
-
+func TestCancelledQueryCloseBoundedByUpdateTimeout(t *testing.T) {
 	srv := &blockingCloseServer{}
 	flightSrv := flight.NewServerWithMiddleware(nil)
 	flightSrv.RegisterFlightService(flightsql.NewFlightServer(srv))
@@ -148,11 +145,11 @@ func TestCancelledQueryCloseBoundedByDefaultTimeout(t *testing.T) {
 	bldr.Field(0).(*array.Int64Builder).AppendValues([]int64{1, 2}, nil)
 	batch := bldr.NewRecordBatch()
 
+	require.NoError(t, stmt.SetOption(OptionTimeoutUpdate, "0.2"))
 	require.NoError(t, stmt.SetSqlQuery("SELECT ?"))
 	require.NoError(t, stmt.Bind(context.Background(), batch))
 	batch.Release()
 
-	// OptionTimeoutUpdate is intentionally unset so implicitCloseContext enforces the bound.
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 
@@ -164,6 +161,7 @@ func TestCancelledQueryCloseBoundedByDefaultTimeout(t *testing.T) {
 	require.ErrorAs(t, err, &adbcErr)
 	require.Equal(t, adbc.StatusTimeout, adbcErr.Code)
 	require.True(t, srv.closeCalled.Load())
+	require.True(t, srv.closeHadDeadline.Load())
 	require.Less(t, elapsed, 2*time.Second)
 	alloc.AssertSize(t, 0)
 }

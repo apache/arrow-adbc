@@ -195,10 +195,16 @@ type statement struct {
 
 // defaultImplicitCloseTimeout bounds synchronous ClosePreparedStatement RPCs
 // performed during internal cleanup when no explicit update timeout is configured.
-var defaultImplicitCloseTimeout = 5 * time.Second
+const defaultImplicitCloseTimeout = 5 * time.Second
 
 func (s *statement) hasBound() bool {
 	return s.bound != nil || s.streamBind != nil
+}
+
+// hasActiveBound reports whether Arrow Go's PreparedStatement will send DoPut
+// to overwrite server-side parameters (it skips DoPut for nil or 0-row batches).
+func (s *statement) hasActiveBound() bool {
+	return (s.bound != nil && s.bound.NumRows() > 0) || s.streamBind != nil
 }
 
 func (s *statement) clearBound() {
@@ -282,12 +288,18 @@ func (s *statement) closePreparedForReconfigure() error {
 	return nil
 }
 
-func (s *statement) prepareIfBound(ctx context.Context) error {
+func (s *statement) prepareForExecute(ctx context.Context) error {
 	if s.targetTable != "" {
 		return nil
 	}
 	if s.prepared != nil {
-		if !s.preparedImplicitly || s.preparedTxnMatches() {
+		if !s.preparedImplicitly {
+			if s.preparedTxnMatches() {
+				return nil
+			}
+			return s.prepare(ctx, false)
+		}
+		if s.hasActiveBound() && s.preparedTxnMatches() {
 			return nil
 		}
 		s.closePreparedStatementQuietly(ctx)
@@ -683,7 +695,7 @@ func (s *statement) ExecuteQuery(ctx context.Context) (rdr array.RecordReader, n
 	}
 
 	var isUpdateQuery bool
-	if err = s.prepareIfBound(ctx); err != nil {
+	if err = s.prepareForExecute(ctx); err != nil {
 		return nil, -1, err
 	}
 	defer func() {
@@ -766,7 +778,7 @@ func (s *statement) ExecuteUpdate(ctx context.Context) (n int64, err error) {
 		return s.executeIngest(ctx)
 	}
 
-	if err = s.prepareIfBound(ctx); err != nil {
+	if err = s.prepareForExecute(ctx); err != nil {
 		return -1, err
 	}
 	defer func() {
@@ -813,7 +825,7 @@ func (s *statement) Prepare(ctx context.Context) error {
 
 func (s *statement) prepare(ctx context.Context, implicit bool) (err error) {
 	if s.prepared != nil {
-		if s.preparedTxnMatches() {
+		if s.preparedTxnMatches() && (!s.preparedImplicitly || s.hasActiveBound()) {
 			if !implicit {
 				s.preparedImplicitly = false
 			}
@@ -822,7 +834,6 @@ func (s *statement) prepare(ctx context.Context, implicit bool) (err error) {
 		if err = s.checkIncrementalQueryNotInProgress(); err != nil {
 			return err
 		}
-		s.closePreparedStatementQuietly(ctx)
 	}
 
 	const (
@@ -837,11 +848,11 @@ func (s *statement) prepare(ctx context.Context, implicit bool) (err error) {
 
 	span.AddEvent("starting", trace.WithAttributes(s.queryAttrs()...))
 
-	ctx = metadata.NewOutgoingContext(ctx, s.hdrs)
+	callCtx := metadata.NewOutgoingContext(ctx, s.hdrs)
 	var header, trailer metadata.MD
 	var prep *flightsql.PreparedStatement
 	txn := s.cnxn.txn
-	prep, err = s.query.prepare(ctx, s.cnxn, grpc.Header(&header), grpc.Trailer(&trailer), s.timeouts)
+	prep, err = s.query.prepare(callCtx, s.cnxn, grpc.Header(&header), grpc.Trailer(&trailer), s.timeouts)
 
 	defer func() {
 		finishAttrs := []attribute.KeyValue{attribute.Float64("duration_s", time.Since(startTime).Seconds())}
@@ -853,6 +864,7 @@ func (s *statement) prepare(ctx context.Context, implicit bool) (err error) {
 	if err != nil {
 		return adbcFromFlightStatusWithDetails(err, header, trailer, operationName)
 	}
+	s.closePreparedStatementQuietly(ctx)
 	s.prepared = prep
 	s.preparedImplicitly = implicit
 	s.preparedTxn = txn
@@ -987,7 +999,7 @@ func (s *statement) ExecutePartitions(ctx context.Context) (sc *arrow.Schema, ou
 	}
 
 	if !s.hasIncrementalQueryInProgress() {
-		if err = s.prepareIfBound(ctx); err != nil {
+		if err = s.prepareForExecute(ctx); err != nil {
 			return nil, out, -1, err
 		}
 	}
