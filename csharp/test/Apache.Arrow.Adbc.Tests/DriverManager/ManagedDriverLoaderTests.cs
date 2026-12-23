@@ -77,7 +77,7 @@ namespace Apache.Arrow.Adbc.Tests.DriverManager
 
             string sourceDir = Path.GetDirectoryName(sourcePath)!;
             string baseName = Path.GetFileNameWithoutExtension(sourcePath);
-            foreach (string companion in new[] { ".deps.json", ".runtimeconfig.json", ".pdb" })
+            foreach (string companion in new[] { ".deps.json", ".runtimeconfig.json" })
             {
                 string from = Path.Combine(sourceDir, baseName + companion);
                 if (File.Exists(from))
