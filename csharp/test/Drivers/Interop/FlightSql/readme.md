@@ -91,7 +91,7 @@ simultaneously. To use multiple data sources, you can configure them like:
 Use the following command to run a local test instance of Spice.ai OSS. An example test configuration is available at [flightsql-spiceai.json](/csharp/configs/flightsql-spiceai.json).
 
 ```bash
-docker compose up --build spiceai-test
+docker compose up spiceai-test
 ```
 
 Output:
