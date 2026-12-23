@@ -19,6 +19,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.ComponentModel;
+using System.Data;
 using System.Data.Common;
 using System.Data.SqlTypes;
 using System.Linq;
@@ -460,6 +461,244 @@ namespace Apache.Arrow.Adbc.Tests.Client
             }
 
             Assert.Equal(expectedRows, rows);
+        }
+
+        private static (
+            Mock<AdbcDriver> Driver,
+            Mock<AdbcDatabase> Database,
+            Mock<Adbc.AdbcConnection> InnerConnection,
+            AdbcClient.AdbcConnection Connection) CreateMockConnection()
+        {
+            Mock<Adbc.AdbcConnection> mockConnection = new Mock<Adbc.AdbcConnection>();
+            Mock<AdbcDatabase> mockDatabase = new Mock<AdbcDatabase>();
+            mockDatabase.Setup(x => x.Connect(It.IsAny<IReadOnlyDictionary<string, string>?>())).Returns(mockConnection.Object);
+
+            Mock<AdbcDriver> mockDriver = new Mock<AdbcDriver>();
+            mockDriver.Setup(x => x.Open(It.IsAny<IReadOnlyDictionary<string, string>>())).Returns(mockDatabase.Object);
+
+            Dictionary<string, string> parameters = new Dictionary<string, string> { ["uri"] = "test" };
+            AdbcClient.AdbcConnection connection = new AdbcClient.AdbcConnection(mockDriver.Object, parameters, new Dictionary<string, string>());
+
+            return (mockDriver, mockDatabase, mockConnection, connection);
+        }
+
+        [Fact]
+        public void DisposeDisposesOwnedConnectionAndDatabaseInOrder()
+        {
+            List<string> disposed = new List<string>();
+            (Mock<AdbcDriver> mockDriver, Mock<AdbcDatabase> mockDatabase, Mock<Adbc.AdbcConnection> mockConnection, AdbcClient.AdbcConnection connection) =
+                CreateMockConnection();
+            mockConnection.Setup(x => x.Dispose()).Callback(() => disposed.Add("connection"));
+            mockDatabase.Setup(x => x.Dispose()).Callback(() => disposed.Add("database"));
+
+            connection.Open();
+            connection.Dispose();
+            connection.Dispose();
+
+            Assert.Equal(ConnectionState.Closed, connection.State);
+            Assert.Equal(new[] { "connection", "database" }, disposed);
+            mockConnection.Verify(x => x.Dispose(), Times.Once);
+            mockDatabase.Verify(x => x.Dispose(), Times.Once);
+            mockDriver.Verify(x => x.Dispose(), Times.Never);
+        }
+
+        [Fact]
+        public void CloseDisposesOwnedConnectionAndDatabaseAndAllowsReopen()
+        {
+            Mock<Adbc.AdbcConnection> mockConnection1 = new Mock<Adbc.AdbcConnection>();
+            Mock<AdbcDatabase> mockDatabase1 = new Mock<AdbcDatabase>();
+            mockDatabase1.Setup(x => x.Connect(It.IsAny<IReadOnlyDictionary<string, string>?>())).Returns(mockConnection1.Object);
+
+            Mock<Adbc.AdbcConnection> mockConnection2 = new Mock<Adbc.AdbcConnection>();
+            Mock<AdbcDatabase> mockDatabase2 = new Mock<AdbcDatabase>();
+            mockDatabase2.Setup(x => x.Connect(It.IsAny<IReadOnlyDictionary<string, string>?>())).Returns(mockConnection2.Object);
+
+            Mock<AdbcDriver> mockDriver = new Mock<AdbcDriver>();
+            mockDriver.SetupSequence(x => x.Open(It.IsAny<IReadOnlyDictionary<string, string>>()))
+                .Returns(mockDatabase1.Object)
+                .Returns(mockDatabase2.Object);
+
+            Dictionary<string, string> parameters = new Dictionary<string, string> { ["uri"] = "test" };
+            AdbcClient.AdbcConnection connection = new AdbcClient.AdbcConnection(mockDriver.Object, parameters, new Dictionary<string, string>());
+
+            connection.Open();
+            connection.Close();
+
+            Assert.Equal(ConnectionState.Closed, connection.State);
+            mockConnection1.Verify(x => x.Dispose(), Times.Once);
+            mockDatabase1.Verify(x => x.Dispose(), Times.Once);
+
+            connection.Open();
+            connection.Dispose();
+
+            Assert.Equal(ConnectionState.Closed, connection.State);
+            mockConnection2.Verify(x => x.Dispose(), Times.Once);
+            mockDatabase2.Verify(x => x.Dispose(), Times.Once);
+            mockDriver.Verify(x => x.Dispose(), Times.Never);
+        }
+
+        [Fact]
+        public void OpenDisposesDatabaseWhenConnectThrows()
+        {
+            (Mock<AdbcDriver> mockDriver, Mock<AdbcDatabase> mockDatabase, _, AdbcClient.AdbcConnection connection) =
+                CreateMockConnection();
+            mockDatabase.Setup(x => x.Connect(It.IsAny<IReadOnlyDictionary<string, string>?>()))
+                .Throws<InvalidOperationException>();
+
+            using (connection)
+            {
+                Assert.Throws<InvalidOperationException>(() => connection.Open());
+                Assert.Equal(ConnectionState.Closed, connection.State);
+            }
+
+            mockDatabase.Verify(x => x.Dispose(), Times.Once);
+            mockDriver.Verify(x => x.Dispose(), Times.Never);
+        }
+
+        [Fact]
+        public void OpenPreservesConnectExceptionWhenDatabaseDisposeThrows()
+        {
+            (Mock<AdbcDriver> mockDriver, Mock<AdbcDatabase> mockDatabase, _, AdbcClient.AdbcConnection connection) =
+                CreateMockConnection();
+            mockDatabase.Setup(x => x.Connect(It.IsAny<IReadOnlyDictionary<string, string>?>()))
+                .Throws(new AdbcException("connect failed", AdbcStatusCode.Unauthenticated));
+            mockDatabase.Setup(x => x.Dispose())
+                .Throws(new AdbcException("dispose failed", AdbcStatusCode.InternalError));
+
+            using (connection)
+            {
+                AdbcException exception = Assert.Throws<AdbcException>(() => connection.Open());
+                Assert.Equal("connect failed", exception.Message);
+                Assert.Equal(AdbcStatusCode.Unauthenticated, exception.Status);
+                Assert.Equal(ConnectionState.Closed, connection.State);
+            }
+
+            mockDatabase.Verify(x => x.Dispose(), Times.Once);
+            mockDriver.Verify(x => x.Dispose(), Times.Never);
+        }
+
+        [Fact]
+        public void DisposeDisposesDatabaseWhenConnectionDisposeThrows()
+        {
+            (Mock<AdbcDriver> mockDriver, Mock<AdbcDatabase> mockDatabase, Mock<Adbc.AdbcConnection> mockConnection, AdbcClient.AdbcConnection connection) =
+                CreateMockConnection();
+            mockConnection.Setup(x => x.Dispose()).Throws<InvalidOperationException>();
+
+            connection.Open();
+
+            Assert.Throws<InvalidOperationException>(() => connection.Dispose());
+            Assert.Equal(ConnectionState.Closed, connection.State);
+            mockConnection.Verify(x => x.Dispose(), Times.Once);
+            mockDatabase.Verify(x => x.Dispose(), Times.Once);
+            mockDriver.Verify(x => x.Dispose(), Times.Never);
+        }
+
+        [Fact]
+        public void DisposePreservesConnectionDisposeExceptionWhenDatabaseDisposeThrows()
+        {
+            (Mock<AdbcDriver> mockDriver, Mock<AdbcDatabase> mockDatabase, Mock<Adbc.AdbcConnection> mockConnection, AdbcClient.AdbcConnection connection) =
+                CreateMockConnection();
+            mockConnection.Setup(x => x.Dispose())
+                .Throws(new AdbcException("connection dispose failed", AdbcStatusCode.IOError));
+            mockDatabase.Setup(x => x.Dispose())
+                .Throws(new AdbcException("database dispose failed", AdbcStatusCode.InternalError));
+
+            connection.Open();
+
+            AdbcException exception = Assert.Throws<AdbcException>(() => connection.Dispose());
+            Assert.Equal("connection dispose failed", exception.Message);
+            Assert.Equal(AdbcStatusCode.IOError, exception.Status);
+            Assert.Equal(ConnectionState.Closed, connection.State);
+            mockConnection.Verify(x => x.Dispose(), Times.Once);
+            mockDatabase.Verify(x => x.Dispose(), Times.Once);
+            mockDriver.Verify(x => x.Dispose(), Times.Never);
+        }
+
+        [Fact]
+        public void DisposeRollsBackActiveTransactionAndDisposesResources()
+        {
+            (Mock<AdbcDriver> mockDriver, Mock<AdbcDatabase> mockDatabase, Mock<Adbc.AdbcConnection> mockConnection, AdbcClient.AdbcConnection connection) =
+                CreateMockConnection();
+
+            connection.Open();
+            using (DbTransaction transaction = connection.BeginTransaction())
+            {
+                connection.Dispose();
+            }
+
+            Assert.Equal(ConnectionState.Closed, connection.State);
+            mockConnection.Verify(x => x.Rollback(), Times.Once);
+            mockConnection.Verify(x => x.Dispose(), Times.Once);
+            mockDatabase.Verify(x => x.Dispose(), Times.Once);
+            mockDriver.Verify(x => x.Dispose(), Times.Never);
+        }
+
+        [Fact]
+        public void ClosePreservesRollbackExceptionWhenCleanupThrows()
+        {
+            (Mock<AdbcDriver> mockDriver, Mock<AdbcDatabase> mockDatabase, Mock<Adbc.AdbcConnection> mockConnection, AdbcClient.AdbcConnection connection) =
+                CreateMockConnection();
+            mockConnection.Setup(x => x.Rollback())
+                .Throws(new AdbcException("rollback failed", AdbcStatusCode.InvalidState));
+            mockConnection.Setup(x => x.Dispose())
+                .Throws(new AdbcException("connection dispose failed", AdbcStatusCode.IOError));
+            mockDatabase.Setup(x => x.Dispose())
+                .Throws(new AdbcException("database dispose failed", AdbcStatusCode.InternalError));
+
+            connection.Open();
+            using (DbTransaction transaction = connection.BeginTransaction())
+            {
+                AdbcException exception = Assert.Throws<AdbcException>(() => connection.Close());
+                Assert.Equal("rollback failed", exception.Message);
+                Assert.Equal(AdbcStatusCode.InvalidState, exception.Status);
+            }
+
+            Assert.Equal(ConnectionState.Closed, connection.State);
+            mockConnection.Verify(x => x.Rollback(), Times.Once);
+            mockConnection.Verify(x => x.Dispose(), Times.Once);
+            mockDatabase.Verify(x => x.Dispose(), Times.Once);
+            mockDriver.Verify(x => x.Dispose(), Times.Never);
+        }
+
+        [Fact]
+        public void DisposeSuppressesRollbackExceptionAndDisposesResources()
+        {
+            (Mock<AdbcDriver> mockDriver, Mock<AdbcDatabase> mockDatabase, Mock<Adbc.AdbcConnection> mockConnection, AdbcClient.AdbcConnection connection) =
+                CreateMockConnection();
+            mockConnection.Setup(x => x.Rollback())
+                .Throws(new AdbcException("rollback failed", AdbcStatusCode.InvalidState));
+
+            connection.Open();
+            using (DbTransaction transaction = connection.BeginTransaction())
+            {
+                connection.Dispose();
+            }
+
+            Assert.Equal(ConnectionState.Closed, connection.State);
+            mockConnection.Verify(x => x.Rollback(), Times.Once);
+            mockConnection.Verify(x => x.Dispose(), Times.Once);
+            mockDatabase.Verify(x => x.Dispose(), Times.Once);
+            mockDriver.Verify(x => x.Dispose(), Times.Never);
+        }
+
+        [Fact]
+        public void DisposeDoesNotDisposeExternallyProvidedDatabase()
+        {
+            Mock<Adbc.AdbcConnection> mockConnection = new Mock<Adbc.AdbcConnection>();
+            Mock<AdbcDatabase> mockDatabase = new Mock<AdbcDatabase>();
+            Mock<AdbcDriver> mockDriver = new Mock<AdbcDriver>();
+
+            AdbcClient.AdbcConnection connection = new AdbcClient.AdbcConnection(
+                mockDriver.Object,
+                mockDatabase.Object,
+                mockConnection.Object);
+
+            connection.Dispose();
+
+            Assert.Equal(ConnectionState.Closed, connection.State);
+            mockConnection.Verify(x => x.Dispose(), Times.Once);
+            mockDatabase.Verify(x => x.Dispose(), Times.Never);
+            mockDriver.Verify(x => x.Dispose(), Times.Never);
         }
     }
 
