@@ -94,9 +94,9 @@ class AdbcRecordBatchReader(pyarrow.RecordBatchReader):
         except Exception as e:
             self._helper.check_error(e)
 
-    def read_next_batch(self, *args, **kwargs):
+    def read_next_batch(self):
         try:
-            return self._reader.read_next_batch(*args, **kwargs)
+            return self._reader.read_next_batch()
         except Exception as e:
             self._helper.check_error(e)
 
@@ -106,9 +106,9 @@ class AdbcRecordBatchReader(pyarrow.RecordBatchReader):
         except Exception as e:
             self._helper.check_error(e)
 
-    def read_pandas(self, *args, **kwargs):
+    def read_pandas(self, **kwargs):
         try:
-            return self._reader.read_pandas(*args, **kwargs)
+            return self._reader.read_pandas(**kwargs)
         except Exception as e:
             self._helper.check_error(e)
 
