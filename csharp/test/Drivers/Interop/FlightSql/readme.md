@@ -94,8 +94,6 @@ Use the following command to run a local test instance of Spice.ai OSS. An examp
 docker compose up --build spiceai-test
 ```
 
-The image build downloads DuckDB's TPC-H `nation.parquet` and verifies its SHA-256 checksum. Spice loads the local file at startup.
-
 Output:
 
 ```console
