@@ -205,6 +205,36 @@ else:
 # Functions
 
 
+def _resolve_autocommit(
+    autocommit: Optional[bool],
+    conn_kwargs: Optional[Mapping[str, str]],
+) -> bool:
+    """Resolve the effective autocommit setting.
+
+    An explicit ``autocommit`` argument and the
+    ``adbc.connection.autocommit`` option in ``conn_kwargs`` must not
+    conflict.  If neither is given, autocommit is disabled, as DB-API
+    requires.
+    """
+    conn_autocommit = (conn_kwargs or {}).get("adbc.connection.autocommit")
+    if conn_autocommit is not None:
+        if conn_autocommit not in ("true", "false"):
+            raise ValueError(
+                "conn_kwargs['adbc.connection.autocommit'] must be "
+                f"'true' or 'false', got {conn_autocommit!r}"
+            )
+        if autocommit is not None and autocommit != (conn_autocommit == "true"):
+            raise ValueError(
+                f"autocommit={autocommit} conflicts with "
+                "conn_kwargs['adbc.connection.autocommit']="
+                f"{conn_autocommit!r}"
+            )
+        return conn_autocommit == "true"
+    if autocommit is None:
+        return False
+    return autocommit
+
+
 def connect(
     driver: Optional[Union[str, pathlib.Path]] = None,
     uri: Optional[str] = None,
@@ -213,7 +243,7 @@ def connect(
     entrypoint: Optional[str] = None,
     db_kwargs: Optional[Mapping[str, Union[str, pathlib.Path]]] = None,
     conn_kwargs: Optional[Mapping[str, str]] = None,
-    autocommit=False,
+    autocommit: Optional[bool] = None,
 ) -> "Connection":
     """
     Connect to a database via ADBC.
@@ -261,10 +291,12 @@ def connect(
         Key-value parameters to pass to the driver to initialize the
         connection.
     autocommit
-        Whether to enable autocommit.  For compliance with DB-API,
-        this is disabled by default.  A warning will be emitted if it
-        cannot be disabled.  This takes precedence over the
-        ``adbc.connection.autocommit`` option in ``conn_kwargs``.
+        Whether to enable autocommit.  If not specified, the
+        ``adbc.connection.autocommit`` option in ``conn_kwargs`` is
+        used if present; otherwise, for compliance with DB-API, this
+        is disabled by default.  Specifying both with conflicting
+        values is an error.  A warning will be emitted if it cannot
+        be disabled.
     """
     db = None
     conn = None
@@ -285,6 +317,10 @@ def connect(
 
     if all(k not in db_kwargs for k in ("driver", "uri", "profile")):
         raise TypeError("Must specify at least one of 'driver', 'uri', or 'profile'")
+
+    # Validate before creating the connection: some drivers reject
+    # the autocommit option pre-init, which would mask the conflict.
+    autocommit = _resolve_autocommit(autocommit, conn_kwargs)
 
     try:
         db = _lib.AdbcDatabase(**db_kwargs)
@@ -366,9 +402,11 @@ class Connection(_Closeable):
         conn: _lib.AdbcConnection,
         conn_kwargs: Optional[Mapping[str, str]] = None,
         *,
-        autocommit=False,
+        autocommit: Optional[bool] = None,
         backend: Optional[_dbapi_backend.DbapiBackend] = None,
     ) -> None:
+        autocommit = _resolve_autocommit(autocommit, conn_kwargs)
+
         if backend is None:
             backend = _dbapi_backend.default_backend()
 
@@ -506,10 +544,18 @@ class Connection(_Closeable):
         This is an extension and not part of the DBAPI standard.
         """
         conn = _lib.AdbcConnection(self._db._db, **(self._conn_kwargs or {}))
+        # The effective autocommit state is passed explicitly, so drop
+        # the conn_kwargs option to avoid a spurious conflict if the
+        # driver could not honour it on the original connection.
+        conn_kwargs = {
+            k: v
+            for k, v in (self._conn_kwargs or {}).items()
+            if k != "adbc.connection.autocommit"
+        }
         return Connection(
             self._db,
             conn,
-            self._conn_kwargs,
+            conn_kwargs,
             autocommit=self._autocommit,
             backend=self._backend,
         )

@@ -99,7 +99,7 @@ def connect(
     db_kwargs: typing.Optional[typing.Dict[str, str]] = None,
     conn_kwargs: typing.Optional[typing.Dict[str, str]] = None,
     *,
-    autocommit: bool = False,
+    autocommit: typing.Optional[bool] = None,
     **kwargs,
 ) -> "Connection":
     """
@@ -115,9 +115,12 @@ def connect(
         Connection-specific parameters.  (ADBC differentiates between
         a 'database' object shared between multiple 'connection'
         objects.)
-    autocommit : bool
+    autocommit : bool, optional
         Enable autocommit mode. If True, transactions are automatically
-        committed after each statement. Defaults to False.
+        committed after each statement. If not specified, the
+        ``adbc.connection.autocommit`` option in ``conn_kwargs`` is
+        used if present, and autocommit is disabled otherwise.
+        Specifying both with conflicting values is an error.
     **kwargs
         Additional keyword arguments passed to the Connection constructor.
     """

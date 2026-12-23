@@ -113,8 +113,7 @@ def test_clone_autocommit(tmp_path: pathlib.Path) -> None:
 
 @pytest.mark.sqlite
 def test_autocommit_true_is_applied(tmp_path: pathlib.Path) -> None:
-    # autocommit=True must be applied to the driver, not just assumed,
-    # so it wins over a connection that had autocommit disabled.
+    # autocommit=True must be applied to the driver, not just assumed.
     db = adbc_driver_manager.AdbcDatabase(
         driver="adbc_driver_sqlite", uri=(tmp_path / "test.db").as_uri()
     )
@@ -123,6 +122,43 @@ def test_autocommit_true_is_applied(tmp_path: pathlib.Path) -> None:
     assert raw.get_option("adbc.connection.autocommit") == "false"
 
     with dbapi.Connection(db, raw, autocommit=True) as conn:
+        assert conn.adbc_connection.get_option("adbc.connection.autocommit") == "true"
+
+
+@pytest.mark.sqlite
+def test_autocommit_from_conn_kwargs(tmp_path: pathlib.Path) -> None:
+    # Without an explicit autocommit argument, the conn_kwargs option
+    # decides; with neither, autocommit is disabled (DB-API default).
+    uri = (tmp_path / "test.db").as_uri()
+    with dbapi.connect(
+        driver="adbc_driver_sqlite",
+        uri=uri,
+        conn_kwargs={"adbc.connection.autocommit": "true"},
+    ) as conn:
+        assert conn.adbc_connection.get_option("adbc.connection.autocommit") == "true"
+
+    with dbapi.connect(driver="adbc_driver_sqlite", uri=uri) as conn:
+        assert conn.adbc_connection.get_option("adbc.connection.autocommit") == "false"
+
+
+@pytest.mark.sqlite
+def test_autocommit_conflicting_conn_kwargs(tmp_path: pathlib.Path) -> None:
+    uri = (tmp_path / "test.db").as_uri()
+    with pytest.raises(ValueError, match="conflicts"):
+        dbapi.connect(
+            driver="adbc_driver_sqlite",
+            uri=uri,
+            conn_kwargs={"adbc.connection.autocommit": "false"},
+            autocommit=True,
+        )
+
+    # The same value in both places is fine.
+    with dbapi.connect(
+        driver="adbc_driver_sqlite",
+        uri=uri,
+        conn_kwargs={"adbc.connection.autocommit": "true"},
+        autocommit=True,
+    ) as conn:
         assert conn.adbc_connection.get_option("adbc.connection.autocommit") == "true"
 
 
