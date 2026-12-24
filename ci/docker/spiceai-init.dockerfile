@@ -31,11 +31,10 @@ kind: Spicepod
 name: app
 
 datasets:
-  - from: s3://spiceai-demo-datasets/tpch/nation/
+  - from: https://blobs.duckdb.org/data/tpch-sf0.01-parquet/nation.parquet
     name: nation
     params:
       file_format: parquet
-      client_timeout: 60s
     acceleration:
       enabled: true
 EOF
