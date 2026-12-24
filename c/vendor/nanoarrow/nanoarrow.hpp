@@ -439,7 +439,7 @@ NANOARROW_CXX_NAMESPACE_BEGIN
 /// minimal useful example of this pattern.
 ///
 /// The methods must be accessible to the ArrayStreamFactory, either as public methods or
-/// by declaring ArrayStreamFactory<ImplClass> a friend. Implementors are encouraged (but
+/// by declaring ArrayStreamFactory<ImplClass> a friend. Implementers are encouraged (but
 /// not required) to implement a ToArrayStream(ArrowArrayStream*) that creates a new
 /// instance owned by the ArrowArrayStream and moves the relevant data to that instance.
 ///
@@ -919,7 +919,7 @@ class ViewArrayAsBytes {
   using const_iterator = typename internal::RandomAccessRange<Get>::const_iterator;
   const_iterator begin() const { return range_.begin(); }
   const_iterator end() const { return range_.end(); }
-  value_type operator[](int64_t i) const { return range_.get(i); }
+  value_type operator[](int64_t i) const { return range_.get(range_.offset + i); }
 };
 
 class ViewBinaryViewArrayAsBytes {
@@ -973,7 +973,7 @@ class ViewBinaryViewArrayAsBytes {
   using const_iterator = typename internal::RandomAccessRange<Get>::const_iterator;
   const_iterator begin() const { return range_.begin(); }
   const_iterator end() const { return range_.end(); }
-  value_type operator[](int64_t i) const { return range_.get(i); }
+  value_type operator[](int64_t i) const { return range_.get(range_.offset + i); }
 };
 
 /// \brief A range-for compatible wrapper for ArrowArray of fixed size binary
@@ -1024,7 +1024,7 @@ class ViewArrayAsFixedSizeBytes {
   using const_iterator = typename internal::RandomAccessRange<Get>::const_iterator;
   const_iterator begin() const { return range_.begin(); }
   const_iterator end() const { return range_.end(); }
-  value_type operator[](int64_t i) const { return range_.get(i); }
+  value_type operator[](int64_t i) const { return range_.get(range_.offset + i); }
 };
 
 /// \brief A range-for compatible wrapper for ArrowArrayStream
