@@ -1245,7 +1245,7 @@ natural fit for each other.</p>
 </pre></div>
 </div>
 <p>We’ll use Polars to create a sample table with
-<a class="reference external" href="https://docs.pola.rs/api/python/stable/reference/api/polars.DataFrame.write_database.html#polars.DataFrame.write_database" title="(in Polars)"><code class="xref py py-meth docutils literal notranslate"><span class="pre">polars.DataFrame.write_database()</span></code></a>.  We don’t need
+<a class="reference external" href="https://docs.polars.io/api/python/stable/reference/api/polars.DataFrame.write_database.html#polars.DataFrame.write_database" title="(in Polars)"><code class="xref py py-meth docutils literal notranslate"><span class="pre">polars.DataFrame.write_database()</span></code></a>.  We don’t need
 to open an ADBC connection ourselves with Polars.</p>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="linenos">44</span><span class="n">data</span> <span class="o">=</span> <span class="n">pl</span><span class="o">.</span><span class="n">DataFrame</span><span class="p">(</span>
 <span class="linenos">45</span>    <span class="p">{</span>
@@ -1257,7 +1257,7 @@ to open an ADBC connection ourselves with Polars.</p>
 </pre></div>
 </div>
 <p>After creating the table, we can use
-<a class="reference external" href="https://docs.pola.rs/api/python/stable/reference/api/polars.read_database_uri.html#polars.read_database_uri" title="(in Polars)"><code class="xref py py-func docutils literal notranslate"><span class="pre">polars.read_database_uri()</span></code></a> to fetch the result.  Again,
+<a class="reference external" href="https://docs.polars.io/api/python/stable/reference/api/polars.read_database_uri.html#polars.read_database_uri" title="(in Polars)"><code class="xref py py-func docutils literal notranslate"><span class="pre">polars.read_database_uri()</span></code></a> to fetch the result.  Again,
 we can just pass the URI and tell Polars to manage ADBC for us.</p>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="linenos">56</span><span class="n">df</span> <span class="o">=</span> <span class="n">pl</span><span class="o">.</span><span class="n">read_database_uri</span><span class="p">(</span><span class="s2">"SELECT * FROM example WHERE ints &gt; 1"</span><span class="p">,</span> <span class="n">uri</span><span class="p">,</span> <span class="n">engine</span><span class="o">=</span><span class="s2">"adbc"</span><span class="p">)</span>
 <span class="linenos">57</span>
