@@ -1387,6 +1387,26 @@ TEST_F(SqliteReaderTest, InferOneParamStream) {
   ASSERT_EQ(nullptr, reader.array->release);
 }
 
+TEST_F(SqliteReaderTest, EmptyParams) {
+  adbc_validation::StreamReader reader;
+  Handle<struct ArrowSchema> schema;
+  Handle<struct ArrowArray> batch;
+
+  ASSERT_THAT(adbc_validation::MakeSchema(&schema.value, {{"", NANOARROW_TYPE_INT64}}),
+              IsOkErrno());
+  ASSERT_THAT(adbc_validation::MakeBatch<int64_t>(&schema.value, &batch.value,
+                                                  /*error=*/nullptr, {}),
+              IsOkErrno());
+
+  ASSERT_NO_FATAL_FAILURE(Bind(&batch.value, &schema.value));
+  ASSERT_NO_FATAL_FAILURE(Exec("SELECT ? AS col", /*infer_rows=*/2, &reader));
+
+  ASSERT_EQ(1, reader.schema->n_children);
+  ASSERT_STREQ("col", reader.schema->children[0]->name);
+  ASSERT_NO_FATAL_FAILURE(reader.Next());
+  ASSERT_EQ(nullptr, reader.array->release);
+}
+
 TEST_F(SqliteReaderTest, InferTypedParams) {
   adbc_validation::StreamReader reader;
   Handle<struct ArrowSchema> schema;

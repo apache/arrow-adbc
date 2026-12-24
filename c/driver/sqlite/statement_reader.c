@@ -1225,9 +1225,10 @@ AdbcStatusCode InternalAdbcSqliteExportReader(sqlite3* db, sqlite3_stmt* stmt,
     }
   }
 
-  if (status == ADBC_STATUS_OK && !reader->done) {
+  if (status == ADBC_STATUS_OK) {
+    // If there were no rows of parameters, skip the query, but still set the schema
     int64_t num_rows = 0;
-    while (((size_t)num_rows) < batch_size) {
+    while (!reader->done && ((size_t)num_rows) < batch_size) {
       int rc = sqlite3_step(stmt);
       if (rc == SQLITE_DONE) {
         if (!binder) {
