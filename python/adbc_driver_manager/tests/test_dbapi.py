@@ -468,6 +468,19 @@ def test_query_substrait(sqlite) -> None:
 
 
 @pytest.mark.sqlite
+@pytest.mark.parametrize("query", [b"Substrait plan", "SELECT '\ud800'"])
+def test_retry_failed_query(sqlite, query) -> None:
+    with sqlite.cursor() as cur:
+        cur.execute("SELECT 1")
+        # The second attempt must not run the previous query
+        for _ in range(2):
+            with pytest.raises((dbapi.NotSupportedError, UnicodeEncodeError)):
+                cur.execute(query)
+        cur.execute("SELECT 1")
+        assert cur.fetchall() == [(1,)]
+
+
+@pytest.mark.sqlite
 def test_executemany(sqlite) -> None:
     with sqlite.cursor() as cur:
         cur.execute("CREATE TABLE foo (a, b)")
