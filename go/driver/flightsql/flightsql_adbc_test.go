@@ -879,6 +879,236 @@ func (suite *StatementTests) TestSubstrait() {
 	suite.Equal(adbc.StatusNotImplemented, adbcError.Code)
 }
 
+func makeKVBatch(alloc memory.Allocator, keys []int64, vals []string) arrow.RecordBatch {
+	schema := arrow.NewSchema([]arrow.Field{
+		{Name: "k", Type: arrow.PrimitiveTypes.Int64},
+		{Name: "v", Type: arrow.BinaryTypes.String},
+	}, nil)
+	bldr := array.NewRecordBuilder(alloc, schema)
+	defer bldr.Release()
+	bldr.Field(0).(*array.Int64Builder).AppendValues(keys, nil)
+	bldr.Field(1).(*array.StringBuilder).AppendValues(vals, nil)
+	return bldr.NewRecordBatch()
+}
+
+func (suite *StatementTests) execQueryInt64s() []int64 {
+	suite.T().Helper()
+	rdr, _, err := suite.Stmt.ExecuteQuery(suite.ctx)
+	suite.Require().NoError(err)
+	return readAllInt64(suite.T(), rdr)
+}
+
+func (suite *StatementTests) createKVTable(tableName string) func() {
+	suite.T().Helper()
+	suite.Require().NoError(suite.Quirks.DropTable(suite.Cnxn, tableName))
+	suite.Require().NoError(suite.Stmt.SetSqlQuery("CREATE TABLE " + tableName + " (k INTEGER, v TEXT)"))
+	_, err := suite.Stmt.ExecuteUpdate(suite.ctx)
+	suite.Require().NoError(err)
+	return func() {
+		suite.NoError(suite.Quirks.DropTable(suite.Cnxn, tableName))
+	}
+}
+
+func (suite *StatementTests) TestStagedBindClearedOnReconfigureAndPrepareError() {
+	alloc := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer alloc.AssertSize(suite.T(), 0)
+
+	cases := []struct {
+		name          string
+		configure     func() error
+		expectExecErr bool
+	}{
+		{name: "ImplicitPrepareError", configure: func() error { return suite.Stmt.SetSqlQuery("SELECT FROM") }, expectExecErr: true},
+		{name: "SwitchSqlQuery", configure: func() error { return suite.Stmt.SetSqlQuery("SELECT ?") }},
+		{name: "SwitchFromIngestTargetToSqlQuery", configure: func() error { return suite.Stmt.SetOption(adbc.OptionKeyIngestTargetTable, "unused_table") }},
+	}
+
+	for _, tc := range cases {
+		suite.Run(tc.name, func() {
+			batch := makeInt64Batch(alloc, 1, 2)
+			suite.Require().NoError(tc.configure())
+			suite.Require().NoError(suite.Stmt.Bind(suite.ctx, batch))
+			batch.Release()
+
+			if tc.expectExecErr {
+				_, _, err := suite.Stmt.ExecuteQuery(suite.ctx)
+				suite.Require().Error(err)
+				alloc.AssertSize(suite.T(), 0)
+			}
+
+			suite.Require().NoError(suite.Stmt.SetSqlQuery("SELECT 7"))
+			alloc.AssertSize(suite.T(), 0)
+			suite.Equal([]int64{7}, suite.execQueryInt64s())
+		})
+	}
+}
+
+func (suite *StatementTests) TestBindWithoutPrepareExecuteUpdateInTransaction() {
+	const tableName = "bind_without_prepare_txn_update"
+	defer suite.createKVTable(tableName)()
+
+	cnxnOpts := suite.Cnxn.(adbc.PostInitOptions)
+	suite.Require().NoError(cnxnOpts.SetOption(adbc.OptionKeyAutoCommit, adbc.OptionValueDisabled))
+	defer func() {
+		suite.NoError(cnxnOpts.SetOption(adbc.OptionKeyAutoCommit, adbc.OptionValueEnabled))
+	}()
+
+	alloc := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer alloc.AssertSize(suite.T(), 0)
+
+	suite.Require().NoError(suite.Stmt.SetSqlQuery("INSERT INTO " + tableName + " (k, v) VALUES (?, ?)"))
+
+	batch1 := makeKVBatch(alloc, []int64{1}, []string{"one"})
+	suite.Require().NoError(suite.Stmt.Bind(suite.ctx, batch1))
+	batch1.Release()
+	n, err := suite.Stmt.ExecuteUpdate(suite.ctx)
+	suite.Require().NoError(err)
+	suite.EqualValues(1, n)
+	alloc.AssertSize(suite.T(), 0)
+
+	// Implicit ExecuteUpdate must not leave the statement in explicitly prepared state.
+	_, err = suite.Stmt.GetParameterSchema()
+	var adbcErr adbc.Error
+	suite.Require().ErrorAs(err, &adbcErr)
+	suite.Equal(adbc.StatusInvalidState, adbcErr.Code)
+
+	suite.Require().NoError(suite.Cnxn.Commit(suite.ctx))
+
+	batch2 := makeKVBatch(alloc, []int64{2}, []string{"two"})
+	suite.Require().NoError(suite.Stmt.Bind(suite.ctx, batch2))
+	batch2.Release()
+	n, err = suite.Stmt.ExecuteUpdate(suite.ctx)
+	suite.Require().NoError(err)
+	suite.EqualValues(1, n)
+	alloc.AssertSize(suite.T(), 0)
+
+	suite.Require().NoError(suite.Cnxn.Commit(suite.ctx))
+	suite.Require().NoError(suite.Stmt.SetSqlQuery("SELECT count(*) FROM " + tableName))
+	suite.Equal([]int64{2}, suite.execQueryInt64s())
+}
+
+func (suite *StatementTests) TestBindWithoutPrepareExecuteQuery() {
+	schema := arrow.NewSchema([]arrow.Field{
+		{Name: "int64s", Type: arrow.PrimitiveTypes.Int64, Nullable: true},
+		{Name: "strings", Type: arrow.BinaryTypes.String, Nullable: true},
+	}, nil)
+
+	bldr := array.NewRecordBuilder(suite.Quirks.Alloc(), schema)
+	defer bldr.Release()
+	bldr.Field(0).(*array.Int64Builder).AppendValues([]int64{42, -42, 0}, []bool{true, true, false})
+	bldr.Field(1).(*array.StringBuilder).AppendValues([]string{"alpha", "", "gamma"}, []bool{true, false, true})
+	batch := bldr.NewRecordBatch()
+	defer batch.Release()
+
+	suite.Require().NoError(suite.Stmt.SetSqlQuery("SELECT ?, ?"))
+	suite.Require().NoError(suite.Stmt.Bind(suite.ctx, batch))
+
+	rdr, _, err := suite.Stmt.ExecuteQuery(suite.ctx)
+	suite.Require().NoError(err)
+	defer rdr.Release()
+
+	var nrows int64
+	for rdr.Next() {
+		rec := rdr.RecordBatch()
+		start, end := nrows, nrows+rec.NumRows()
+		suite.True(array.SliceEqual(rec.Column(0), 0, rec.NumRows(), batch.Column(0), start, end))
+		suite.True(array.SliceEqual(rec.Column(1), 0, rec.NumRows(), batch.Column(1), start, end))
+		nrows += rec.NumRows()
+	}
+	suite.EqualValues(3, nrows)
+	suite.Require().NoError(rdr.Err())
+
+	// Reusing the statement for a plain unparameterized query must not retain the prior bind.
+	suite.Require().NoError(suite.Stmt.SetSqlQuery("SELECT 7"))
+	suite.Equal([]int64{7}, suite.execQueryInt64s())
+}
+
+func (suite *StatementTests) TestBindStreamWithoutPrepareExecuteQuery() {
+	rec1 := makeInt64Batch(suite.Quirks.Alloc(), 10, 20)
+	defer rec1.Release()
+	rec2 := makeInt64Batch(suite.Quirks.Alloc(), 30)
+	defer rec2.Release()
+
+	stream, err := array.NewRecordReader(rec1.Schema(), []arrow.RecordBatch{rec1, rec2})
+	suite.Require().NoError(err)
+	defer stream.Release()
+
+	suite.Require().NoError(suite.Stmt.SetSqlQuery("SELECT ?"))
+	suite.Require().NoError(suite.Stmt.BindStream(suite.ctx, stream))
+	suite.Equal([]int64{10, 20, 30}, suite.execQueryInt64s())
+}
+
+func (suite *StatementTests) TestBindWithoutPrepareExecuteUpdate() {
+	const tableName = "bind_without_prepare_update"
+	defer suite.createKVTable(tableName)()
+
+	batch := makeKVBatch(suite.Quirks.Alloc(), []int64{1, 2}, []string{"one", "two"})
+	defer batch.Release()
+
+	suite.Require().NoError(suite.Stmt.SetSqlQuery("INSERT INTO " + tableName + " (k, v) VALUES (?, ?)"))
+	suite.Require().NoError(suite.Stmt.Bind(suite.ctx, batch))
+	n, err := suite.Stmt.ExecuteUpdate(suite.ctx)
+	suite.Require().NoError(err)
+	suite.EqualValues(2, n)
+
+	batch2 := makeKVBatch(suite.Quirks.Alloc(), []int64{3}, []string{"three"})
+	defer batch2.Release()
+	stream, err := array.NewRecordReader(batch2.Schema(), []arrow.RecordBatch{batch2})
+	suite.Require().NoError(err)
+	defer stream.Release()
+
+	suite.Require().NoError(suite.Stmt.SetSqlQuery("INSERT INTO " + tableName + " (k, v) VALUES (?, ?)"))
+	suite.Require().NoError(suite.Stmt.BindStream(suite.ctx, stream))
+	n, err = suite.Stmt.ExecuteUpdate(suite.ctx)
+	suite.Require().NoError(err)
+	suite.EqualValues(1, n)
+
+	suite.Require().NoError(suite.Stmt.SetSqlQuery("SELECT count(*) FROM " + tableName))
+	suite.Equal([]int64{3}, suite.execQueryInt64s())
+}
+
+func (suite *StatementTests) TestBindBeforePrepare() {
+	batch := makeInt64Batch(suite.Quirks.Alloc(), 99)
+	defer batch.Release()
+
+	// Bind before Prepare transfers staged parameters; repeating Prepare is a no-op.
+	suite.Require().NoError(suite.Stmt.SetSqlQuery("SELECT ?"))
+	suite.Require().NoError(suite.Stmt.Bind(suite.ctx, batch))
+	suite.Require().NoError(suite.Stmt.Prepare(suite.ctx))
+	suite.Require().NoError(suite.Stmt.Prepare(suite.ctx))
+	suite.Equal([]int64{99}, suite.execQueryInt64s())
+
+	batch2 := makeInt64Batch(suite.Quirks.Alloc(), 101, 102)
+	defer batch2.Release()
+	stream, err := array.NewRecordReader(batch2.Schema(), []arrow.RecordBatch{batch2})
+	suite.Require().NoError(err)
+	defer stream.Release()
+
+	suite.Require().NoError(suite.Stmt.SetSqlQuery("SELECT ?"))
+	suite.Require().NoError(suite.Stmt.BindStream(suite.ctx, stream))
+	suite.Require().NoError(suite.Stmt.Prepare(suite.ctx))
+	suite.Equal([]int64{101, 102}, suite.execQueryInt64s())
+
+	// Unbinding a prepared statement with nil stream must not panic.
+	suite.Require().NoError(suite.Stmt.BindStream(suite.ctx, nil))
+}
+
+func (suite *StatementTests) TestBindWithoutPrepareExecutePartitions() {
+	batch := makeInt64Batch(suite.Quirks.Alloc(), 123)
+	defer batch.Release()
+
+	suite.Require().NoError(suite.Stmt.SetSqlQuery("SELECT ?"))
+	suite.Require().NoError(suite.Stmt.Bind(suite.ctx, batch))
+
+	_, partitions, _, err := suite.Stmt.ExecutePartitions(suite.ctx)
+	suite.Require().NoError(err)
+	suite.Require().Equal(uint64(1), partitions.NumPartitions)
+
+	rdr, err := suite.Cnxn.ReadPartition(suite.ctx, partitions.PartitionIDs[0])
+	suite.Require().NoError(err)
+	suite.Equal([]int64{123}, readAllInt64(suite.T(), rdr))
+}
+
 func (suite *StatementTests) TestUnknownOption() {
 	err := suite.Stmt.SetOption("unknown option", "")
 	suite.Require().ErrorContains(err, "Unknown statement option 'unknown option'")

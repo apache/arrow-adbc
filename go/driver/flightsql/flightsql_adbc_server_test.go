@@ -31,6 +31,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/big"
 	"net"
 	"net/http"
@@ -3246,6 +3247,92 @@ func (suite *BulkIngestTests) TestBulkIngestBindStreamMissingTargetExecuteQuery(
 	suite.Contains(err.Error(), "must set IngestTargetTable before bulk ingestion")
 }
 
+func (suite *BulkIngestTests) TestBulkIngestBindMissingTargetExecutePartitions() {
+	alloc := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer alloc.AssertSize(suite.T(), 0)
+
+	stmt, err := suite.cnxn.NewStatement()
+	suite.Require().NoError(err)
+	defer validation.CheckedClose(suite.T(), stmt)
+
+	rec := makeInt64Batch(alloc, 1)
+	suite.Require().NoError(stmt.Bind(context.Background(), rec))
+	rec.Release()
+
+	_, _, _, err = stmt.ExecutePartitions(context.Background())
+	suite.Require().Error(err)
+	suite.Contains(err.Error(), "must set IngestTargetTable before bulk ingestion")
+}
+
+func (suite *BulkIngestTests) TestBulkIngestClearsStagedBind() {
+	alloc := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer alloc.AssertSize(suite.T(), 0)
+
+	stmt, err := suite.cnxn.NewStatement()
+	suite.Require().NoError(err)
+	defer validation.CheckedClose(suite.T(), stmt)
+
+	suite.Require().NoError(stmt.SetOption(adbc.OptionKeyIngestTargetTable, "clear_bind_table"))
+	suite.Require().NoError(stmt.SetOption(adbc.OptionKeyIngestMode, adbc.OptionValueIngestModeCreate))
+
+	rec := makeInt64Batch(alloc, 1, 2)
+	suite.Require().NoError(stmt.Bind(context.Background(), rec))
+	rec.Release()
+
+	nRows, err := stmt.ExecuteUpdate(context.Background())
+	suite.Require().NoError(err)
+	suite.Equal(int64(2), nRows)
+	alloc.AssertSize(suite.T(), 0)
+
+	_, err = stmt.ExecuteUpdate(context.Background())
+	suite.Require().Error(err)
+	suite.Contains(err.Error(), "must call Bind before bulk ingestion")
+}
+
+func (suite *BulkIngestTests) TestBulkIngestSetTargetClearsQueryStagedBind() {
+	alloc := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer alloc.AssertSize(suite.T(), 0)
+
+	stmt, err := suite.cnxn.NewStatement()
+	suite.Require().NoError(err)
+	defer validation.CheckedClose(suite.T(), stmt)
+
+	rec := makeInt64Batch(alloc, 1, 2)
+	suite.Require().NoError(stmt.SetSqlQuery("SELECT ?"))
+	suite.Require().NoError(stmt.Bind(context.Background(), rec))
+	rec.Release()
+
+	suite.Require().NoError(stmt.SetOption(adbc.OptionKeyIngestTargetTable, "switched_from_query"))
+	alloc.AssertSize(suite.T(), 0)
+
+	_, err = stmt.ExecuteUpdate(context.Background())
+	suite.Require().Error(err)
+	suite.Contains(err.Error(), "must call Bind before bulk ingestion")
+	suite.Empty(suite.server.GetIngestRequests())
+}
+
+func (suite *BulkIngestTests) TestSetSubstraitPlanClearsIngestTarget() {
+	alloc := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer alloc.AssertSize(suite.T(), 0)
+
+	stmt, err := suite.cnxn.NewStatement()
+	suite.Require().NoError(err)
+	defer validation.CheckedClose(suite.T(), stmt)
+
+	rec := makeInt64Batch(alloc, 1)
+	suite.Require().NoError(stmt.SetOption(adbc.OptionKeyIngestTargetTable, "some_table"))
+	suite.Require().NoError(stmt.SetSubstraitPlan([]byte("foo")))
+	suite.Require().NoError(stmt.Bind(context.Background(), rec))
+	rec.Release()
+
+	_, _, err = stmt.ExecuteQuery(context.Background())
+	var adbcErr adbc.Error
+	suite.Require().ErrorAs(err, &adbcErr)
+	suite.Equal(adbc.StatusNotImplemented, adbcErr.Code)
+	suite.Empty(suite.server.GetIngestRequests())
+	alloc.AssertSize(suite.T(), 0)
+}
+
 func (suite *BulkIngestTests) TestBulkIngestWithoutBind() {
 	stmt, err := suite.cnxn.NewStatement()
 	suite.Require().NoError(err)
@@ -3451,4 +3538,1249 @@ func (suite *IsUpdateTests) TestIsUpdateTrue() {
 
 func TestIsUpdate(t *testing.T) {
 	suite.Run(t, &IsUpdateTests{})
+}
+
+// ---- Implicit Prepare Lifecycle Tests --------------------
+
+func makeInt64Batch(alloc memory.Allocator, vals ...int64) arrow.RecordBatch {
+	schema := arrow.NewSchema([]arrow.Field{{Name: "a", Type: arrow.PrimitiveTypes.Int64}}, nil)
+	bldr := array.NewRecordBuilder(alloc, schema)
+	defer bldr.Release()
+	bldr.Field(0).(*array.Int64Builder).AppendValues(vals, nil)
+	return bldr.NewRecordBatch()
+}
+
+func readAllInt64(t *testing.T, rdr array.RecordReader) []int64 {
+	t.Helper()
+	defer rdr.Release()
+	var got []int64
+	for rdr.Next() {
+		col := rdr.RecordBatch().Column(0).(*array.Int64)
+		for i := 0; i < col.Len(); i++ {
+			got = append(got, col.Value(i))
+		}
+	}
+	if err := rdr.Err(); err != nil {
+		t.Fatalf("unexpected reader error: %v", err)
+	}
+	return got
+}
+
+var rowsInt64Schema = arrow.NewSchema([]arrow.Field{{Name: "rows", Type: arrow.PrimitiveTypes.Int64}}, nil)
+
+func rowsInt64Stream(alloc memory.Allocator, val int64) (*arrow.Schema, <-chan flight.StreamChunk) {
+	bldr := array.NewRecordBuilder(alloc, rowsInt64Schema)
+	defer bldr.Release()
+	bldr.Field(0).(*array.Int64Builder).Append(val)
+	ch := make(chan flight.StreamChunk, 1)
+	ch <- flight.StreamChunk{Data: bldr.NewRecordBatch()}
+	close(ch)
+	return rowsInt64Schema, ch
+}
+
+func countFlightRows(rdr flight.MessageReader) (int64, error) {
+	var rows int64
+	for rdr.Next() {
+		rows += rdr.RecordBatch().NumRows()
+	}
+	return rows, rdr.Err()
+}
+
+type implicitPrepareSnapshot struct {
+	prepareCount      int
+	pollPreparedCount int
+	pollRetryCount    int
+	preparedTxns      []string
+	stmtQueryTxns     []string
+	stmtUpdateTxns    []string
+	stmtSchemaTxns    []string
+}
+
+type ImplicitPrepareTestServer struct {
+	flightsql.BaseServer
+
+	mu                 sync.Mutex
+	nextHandle         int
+	nextTxn            int
+	prepareCount       int
+	pollPreparedCount  int
+	pollRetryCount     int
+	openHandles        map[string]struct{}
+	boundByHandle      map[string]int64
+	handleTxn          map[string]string
+	endedTxns          map[string]struct{}
+	queryExecByHandle  map[string]int
+	retryFailedOnce    map[string]bool
+	preparedTxns       []string
+	stmtQueryTxns      []string
+	stmtUpdateTxns     []string
+	stmtSchemaTxns     []string
+	closeErr           error
+	failNextPrepareErr error
+	blockClose         bool
+}
+
+func newImplicitPrepareTestServer() *ImplicitPrepareTestServer {
+	return &ImplicitPrepareTestServer{
+		openHandles:       make(map[string]struct{}),
+		boundByHandle:     make(map[string]int64),
+		handleTxn:         make(map[string]string),
+		endedTxns:         make(map[string]struct{}),
+		queryExecByHandle: make(map[string]int),
+		retryFailedOnce:   make(map[string]bool),
+	}
+}
+
+func (srv *ImplicitPrepareTestServer) OpenHandleCount() int {
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	return len(srv.openHandles)
+}
+
+func (srv *ImplicitPrepareTestServer) snapshot() implicitPrepareSnapshot {
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	return implicitPrepareSnapshot{
+		prepareCount:      srv.prepareCount,
+		pollPreparedCount: srv.pollPreparedCount,
+		pollRetryCount:    srv.pollRetryCount,
+		preparedTxns:      slices.Clone(srv.preparedTxns),
+		stmtQueryTxns:     slices.Clone(srv.stmtQueryTxns),
+		stmtUpdateTxns:    slices.Clone(srv.stmtUpdateTxns),
+		stmtSchemaTxns:    slices.Clone(srv.stmtSchemaTxns),
+	}
+}
+
+func (srv *ImplicitPrepareTestServer) setFailNextPrepare(err error) {
+	srv.mu.Lock()
+	srv.failNextPrepareErr = err
+	srv.mu.Unlock()
+}
+
+func (srv *ImplicitPrepareTestServer) setCloseBehavior(closeErr error, block bool) {
+	srv.mu.Lock()
+	srv.closeErr = closeErr
+	srv.blockClose = block
+	srv.mu.Unlock()
+}
+
+func (srv *ImplicitPrepareTestServer) Reset() {
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	srv.prepareCount = 0
+	srv.pollPreparedCount = 0
+	srv.pollRetryCount = 0
+	srv.preparedTxns = nil
+	srv.stmtQueryTxns = nil
+	srv.stmtUpdateTxns = nil
+	srv.stmtSchemaTxns = nil
+	srv.closeErr = nil
+	srv.failNextPrepareErr = nil
+	srv.blockClose = false
+	clear(srv.openHandles)
+	clear(srv.boundByHandle)
+	clear(srv.handleTxn)
+	clear(srv.endedTxns)
+	clear(srv.queryExecByHandle)
+	clear(srv.retryFailedOnce)
+}
+
+func (srv *ImplicitPrepareTestServer) BeginTransaction(_ context.Context, _ flightsql.ActionBeginTransactionRequest) ([]byte, error) {
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	srv.nextTxn++
+	return []byte(fmt.Sprintf("txn#%d", srv.nextTxn)), nil
+}
+
+func (srv *ImplicitPrepareTestServer) EndTransaction(_ context.Context, req flightsql.ActionEndTransactionRequest) error {
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	srv.endedTxns[string(req.GetTransactionId())] = struct{}{}
+	return nil
+}
+
+func (srv *ImplicitPrepareTestServer) CreatePreparedStatement(_ context.Context, req flightsql.ActionCreatePreparedStatementRequest) (flightsql.ActionCreatePreparedStatementResult, error) {
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+
+	if srv.failNextPrepareErr != nil {
+		err := srv.failNextPrepareErr
+		srv.failNextPrepareErr = nil
+		return flightsql.ActionCreatePreparedStatementResult{}, err
+	}
+
+	srv.nextHandle++
+	srv.prepareCount++
+	handle := fmt.Sprintf("%s#%d", req.GetQuery(), srv.nextHandle)
+	txnID := string(req.GetTransactionId())
+	srv.openHandles[handle] = struct{}{}
+	srv.handleTxn[handle] = txnID
+	srv.preparedTxns = append(srv.preparedTxns, txnID)
+
+	result := flightsql.ActionCreatePreparedStatementResult{
+		Handle:          []byte(handle),
+		ParameterSchema: arrow.NewSchema([]arrow.Field{{Name: "a", Type: arrow.PrimitiveTypes.Int64}}, nil),
+	}
+	if req.GetQuery() == "is_update_ok" {
+		t := true
+		result.IsUpdate = &t
+	}
+	return result, nil
+}
+
+func (srv *ImplicitPrepareTestServer) ClosePreparedStatement(ctx context.Context, req flightsql.ActionClosePreparedStatementRequest) error {
+	srv.mu.Lock()
+	block := srv.blockClose
+	closeErr := srv.closeErr
+	srv.mu.Unlock()
+
+	if block {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+
+	srv.mu.Lock()
+	delete(srv.openHandles, string(req.GetPreparedStatementHandle()))
+	srv.mu.Unlock()
+	return closeErr
+}
+
+func (srv *ImplicitPrepareTestServer) checkHandleLocked(handle string) error {
+	if _, ok := srv.openHandles[handle]; !ok {
+		return status.Error(codes.NotFound, "prepared statement handle closed prematurely")
+	}
+	if txnID := srv.handleTxn[handle]; txnID != "" {
+		if _, ended := srv.endedTxns[txnID]; ended {
+			return status.Errorf(codes.FailedPrecondition, "prepared statement belongs to ended transaction %s", txnID)
+		}
+	}
+	return nil
+}
+
+func (srv *ImplicitPrepareTestServer) DoPutPreparedStatementQuery(ctx context.Context, cmd flightsql.PreparedStatementQuery, rdr flight.MessageReader, _ flight.MetadataWriter) ([]byte, error) {
+	handle := string(cmd.GetPreparedStatementHandle())
+	if strings.HasPrefix(handle, "block_query#") {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	rows, err := countFlightRows(rdr)
+	if err != nil {
+		return nil, err
+	}
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	if err := srv.checkHandleLocked(handle); err != nil {
+		return nil, err
+	}
+	srv.boundByHandle[handle] = rows
+	return cmd.GetPreparedStatementHandle(), nil
+}
+
+func (srv *ImplicitPrepareTestServer) GetSchemaStatement(_ context.Context, cmd flightsql.StatementQuery, _ *flight.FlightDescriptor) (*flight.SchemaResult, error) {
+	srv.mu.Lock()
+	srv.stmtSchemaTxns = append(srv.stmtSchemaTxns, string(cmd.GetTransactionId()))
+	srv.mu.Unlock()
+	return &flight.SchemaResult{Schema: flight.SerializeSchema(rowsInt64Schema, srv.Alloc)}, nil
+}
+
+func (srv *ImplicitPrepareTestServer) GetFlightInfoStatement(_ context.Context, cmd flightsql.StatementQuery, desc *flight.FlightDescriptor) (*flight.FlightInfo, error) {
+	srv.mu.Lock()
+	srv.stmtQueryTxns = append(srv.stmtQueryTxns, string(cmd.GetTransactionId()))
+	srv.mu.Unlock()
+
+	tkt, err := flightsql.CreateStatementQueryTicket([]byte(cmd.GetQuery()))
+	if err != nil {
+		return nil, err
+	}
+	return &flight.FlightInfo{
+		FlightDescriptor: desc,
+		Endpoint:         []*flight.FlightEndpoint{{Ticket: &flight.Ticket{Ticket: tkt}}},
+		TotalRecords:     1,
+		TotalBytes:       -1,
+	}, nil
+}
+
+func (srv *ImplicitPrepareTestServer) DoGetStatement(_ context.Context, _ flightsql.StatementQueryTicket) (*arrow.Schema, <-chan flight.StreamChunk, error) {
+	sc, ch := rowsInt64Stream(srv.Alloc, 0)
+	return sc, ch, nil
+}
+
+func (srv *ImplicitPrepareTestServer) DoPutCommandStatementUpdate(_ context.Context, cmd flightsql.StatementUpdate) (int64, error) {
+	srv.mu.Lock()
+	srv.stmtUpdateTxns = append(srv.stmtUpdateTxns, string(cmd.GetTransactionId()))
+	srv.mu.Unlock()
+	return 0, nil
+}
+
+func (srv *ImplicitPrepareTestServer) GetFlightInfoPreparedStatement(_ context.Context, cmd flightsql.PreparedStatementQuery, desc *flight.FlightDescriptor) (*flight.FlightInfo, error) {
+	handle := string(cmd.GetPreparedStatementHandle())
+	if strings.HasPrefix(handle, "fail_query#") {
+		return nil, status.Error(codes.InvalidArgument, "simulated query failure")
+	}
+
+	srv.mu.Lock()
+	if err := srv.checkHandleLocked(handle); err != nil {
+		srv.mu.Unlock()
+		return nil, err
+	}
+	srv.queryExecByHandle[handle]++
+	execNum := srv.queryExecByHandle[handle]
+	srv.mu.Unlock()
+
+	if strings.HasPrefix(handle, "fail_second_query#") && execNum >= 2 {
+		return nil, status.Error(codes.InvalidArgument, "simulated second query failure")
+	}
+	if strings.HasPrefix(handle, "select_ok#") || strings.HasPrefix(handle, "fail_second_query#") {
+		var ticket anypb.Any
+		if err := ticket.MarshalFrom(&flightproto.CommandPreparedStatementQuery{
+			PreparedStatementHandle: cmd.GetPreparedStatementHandle(),
+		}); err != nil {
+			return nil, err
+		}
+		tkt, err := proto.Marshal(&ticket)
+		if err != nil {
+			return nil, err
+		}
+		return &flight.FlightInfo{
+			FlightDescriptor: desc,
+			Endpoint:         []*flight.FlightEndpoint{{Ticket: &flight.Ticket{Ticket: tkt}}},
+			TotalRecords:     1,
+			TotalBytes:       -1,
+		}, nil
+	}
+	return nil, status.Errorf(codes.Unimplemented, "unexpected handle %s", handle)
+}
+
+func (srv *ImplicitPrepareTestServer) DoGetPreparedStatement(_ context.Context, cmd flightsql.PreparedStatementQuery) (*arrow.Schema, <-chan flight.StreamChunk, error) {
+	handle := string(cmd.GetPreparedStatementHandle())
+	srv.mu.Lock()
+	if err := srv.checkHandleLocked(handle); err != nil {
+		srv.mu.Unlock()
+		return nil, nil, err
+	}
+	boundRows := srv.boundByHandle[handle]
+	srv.mu.Unlock()
+
+	sc, ch := rowsInt64Stream(srv.Alloc, boundRows)
+	return sc, ch, nil
+}
+
+func (srv *ImplicitPrepareTestServer) DoPutPreparedStatementUpdate(_ context.Context, cmd flightsql.PreparedStatementUpdate, rdr flight.MessageReader) (int64, error) {
+	handle := string(cmd.GetPreparedStatementHandle())
+	rows, err := countFlightRows(rdr)
+	if err != nil {
+		return -1, err
+	}
+	srv.mu.Lock()
+	err = srv.checkHandleLocked(handle)
+	srv.mu.Unlock()
+	if err != nil {
+		return -1, err
+	}
+	if strings.HasPrefix(handle, "fail_update#") {
+		return -1, status.Error(codes.InvalidArgument, "simulated update failure")
+	}
+	return rows, nil
+}
+
+func (srv *ImplicitPrepareTestServer) PollFlightInfoPreparedStatement(_ context.Context, cmd flightsql.PreparedStatementQuery, desc *flight.FlightDescriptor) (*flight.PollInfo, error) {
+	handle := string(cmd.GetPreparedStatementHandle())
+	if strings.HasPrefix(handle, "fail_poll#") {
+		return nil, status.Error(codes.InvalidArgument, "simulated poll failure")
+	}
+	srv.mu.Lock()
+	if err := srv.checkHandleLocked(handle); err != nil {
+		srv.mu.Unlock()
+		return nil, err
+	}
+	srv.pollPreparedCount++
+	boundRows := srv.boundByHandle[handle]
+	srv.mu.Unlock()
+	if boundRows == 0 {
+		return nil, status.Error(codes.InvalidArgument, "missing bound parameters")
+	}
+	retryCmd, err := proto.Marshal(&wrapperspb.StringValue{Value: handle})
+	if err != nil {
+		return nil, err
+	}
+	endpoints := []*flight.FlightEndpoint{{Ticket: &flight.Ticket{Ticket: []byte(handle + ":1")}}}
+	progress := 0.5
+	if strings.HasPrefix(handle, "poll_zero_then_unavailable#") {
+		endpoints = nil
+		progress = 0.0
+	}
+	return &flight.PollInfo{
+		Info: &flight.FlightInfo{
+			FlightDescriptor: desc,
+			Endpoint:         endpoints,
+			TotalRecords:     boundRows,
+			TotalBytes:       -1,
+		},
+		FlightDescriptor: &flight.FlightDescriptor{
+			Type: flight.DescriptorCMD,
+			Cmd:  retryCmd,
+		},
+		Progress: proto.Float64(progress),
+	}, nil
+}
+
+func (srv *ImplicitPrepareTestServer) PollFlightInfo(_ context.Context, desc *flight.FlightDescriptor) (*flight.PollInfo, error) {
+	var val wrapperspb.StringValue
+	if err := proto.Unmarshal(desc.Cmd, &val); err != nil {
+		return nil, err
+	}
+	handle := val.Value
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	if err := srv.checkHandleLocked(handle); err != nil {
+		return nil, err
+	}
+	if strings.HasPrefix(handle, "poll_zero_then_unavailable#") && !srv.retryFailedOnce[handle] {
+		srv.retryFailedOnce[handle] = true
+		return nil, status.Error(codes.Unavailable, "server temporarily unavailable")
+	}
+	srv.pollRetryCount++
+	endpoints := []*flight.FlightEndpoint{{Ticket: &flight.Ticket{Ticket: []byte(handle + ":1")}}}
+	if !strings.HasPrefix(handle, "poll_zero_then_unavailable#") {
+		endpoints = append(endpoints, &flight.FlightEndpoint{Ticket: &flight.Ticket{Ticket: []byte(handle + ":2")}})
+	}
+	return &flight.PollInfo{
+		Info: &flight.FlightInfo{
+			FlightDescriptor: desc,
+			Endpoint:         endpoints,
+			TotalRecords:     srv.boundByHandle[handle],
+			TotalBytes:       -1,
+		},
+		Progress: proto.Float64(1.0),
+	}, nil
+}
+
+type ImplicitPrepareTests struct {
+	ServerBasedTests
+
+	srv *ImplicitPrepareTestServer
+}
+
+func (suite *ImplicitPrepareTests) SetupSuite() {
+	suite.srv = newImplicitPrepareTestServer()
+	suite.Require().NoError(suite.srv.RegisterSqlInfo(flightsql.SqlInfoFlightSqlServerTransaction, int32(flightsql.SqlTransactionTransaction)))
+	suite.srv.Alloc = memory.DefaultAllocator
+	suite.DoSetupSuite(suite.srv, nil, nil)
+}
+
+func (suite *ImplicitPrepareTests) SetupTest() {
+	suite.srv.Reset()
+	suite.ServerBasedTests.SetupTest()
+}
+
+func (suite *ImplicitPrepareTests) newStmt(cnxn ...adbc.Connection) adbc.Statement {
+	suite.T().Helper()
+	c := suite.cnxn
+	if len(cnxn) > 0 {
+		c = cnxn[0]
+	}
+	stmt, err := c.NewStatement()
+	suite.Require().NoError(err)
+	return stmt
+}
+
+func (suite *ImplicitPrepareTests) bindBatch(stmt adbc.Statement, alloc memory.Allocator, vals ...int64) {
+	suite.T().Helper()
+	batch := makeInt64Batch(alloc, vals...)
+	suite.Require().NoError(stmt.Bind(context.Background(), batch))
+	batch.Release()
+}
+
+func (suite *ImplicitPrepareTests) assertQueryRows(stmt adbc.Statement, want int64) {
+	suite.T().Helper()
+	rdr, _, err := stmt.ExecuteQuery(context.Background())
+	suite.Require().NoError(err)
+	suite.Equal([]int64{want}, readAllInt64(suite.T(), rdr))
+}
+
+func (suite *ImplicitPrepareTests) assertUpdateRows(stmt adbc.Statement, want int64) {
+	suite.T().Helper()
+	nrec, err := stmt.ExecuteUpdate(context.Background())
+	suite.Require().NoError(err)
+	suite.EqualValues(want, nrec)
+}
+
+func (suite *ImplicitPrepareTests) assertPartitionRows(stmt adbc.Statement, want int64) {
+	suite.T().Helper()
+	_, parts, _, err := stmt.ExecutePartitions(context.Background())
+	suite.Require().NoError(err)
+	suite.Require().EqualValues(1, parts.NumPartitions)
+	rdr, err := suite.cnxn.ReadPartition(context.Background(), parts.PartitionIDs[0])
+	suite.Require().NoError(err)
+	suite.Equal([]int64{want}, readAllInt64(suite.T(), rdr))
+}
+
+func (suite *ImplicitPrepareTests) assertIncrementalParts(stmt adbc.Statement, wantParts uint64, wantTotal int64) {
+	suite.T().Helper()
+	_, parts, total, err := stmt.ExecutePartitions(context.Background())
+	suite.Require().NoError(err)
+	suite.EqualValues(wantParts, parts.NumPartitions)
+	suite.EqualValues(wantTotal, total)
+}
+
+func (suite *ImplicitPrepareTests) assertExplicitPrepared(stmt adbc.Statement, wantExplicit bool) {
+	suite.T().Helper()
+	sc, err := stmt.GetParameterSchema()
+	if wantExplicit {
+		suite.Require().NoError(err)
+		suite.Require().NotNil(sc)
+		return
+	}
+	var adbcErr adbc.Error
+	suite.Require().ErrorAs(err, &adbcErr)
+	suite.Equal(adbc.StatusInvalidState, adbcErr.Code)
+}
+
+func (suite *ImplicitPrepareTests) setAutoCommit(val string) {
+	suite.T().Helper()
+	suite.Require().NoError(suite.cnxn.(adbc.PostInitOptions).SetOption(adbc.OptionKeyAutoCommit, val))
+}
+
+func (suite *ImplicitPrepareTests) beginManualTxn() func() {
+	suite.T().Helper()
+	suite.setAutoCommit(adbc.OptionValueDisabled)
+	return func() {
+		suite.NoError(suite.cnxn.(adbc.PostInitOptions).SetOption(adbc.OptionKeyAutoCommit, adbc.OptionValueEnabled))
+	}
+}
+
+func (suite *ImplicitPrepareTests) assertTxnSequence(got []string, wantNonEmpty ...bool) {
+	suite.T().Helper()
+	suite.Require().Len(got, len(wantNonEmpty))
+	for i, nonEmpty := range wantNonEmpty {
+		if nonEmpty {
+			suite.NotEmpty(got[i])
+			if i > 0 && wantNonEmpty[i-1] {
+				suite.NotEqual(got[i-1], got[i])
+			}
+		} else {
+			suite.Empty(got[i])
+		}
+	}
+}
+
+func (suite *ImplicitPrepareTests) closeAndAssertClean(stmt adbc.Statement, alloc *memory.CheckedAllocator) {
+	suite.T().Helper()
+	suite.Require().NoError(stmt.Close())
+	suite.Equal(0, suite.srv.OpenHandleCount())
+	alloc.AssertSize(suite.T(), 0)
+}
+
+func (suite *ImplicitPrepareTests) TestImplicitPrepareClosesHandleOnExecutionError() {
+	alloc := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer alloc.AssertSize(suite.T(), 0)
+
+	cases := []struct {
+		name        string
+		query       string
+		incremental bool
+		exec        func(adbc.Statement) error
+		wantErr     string
+	}{
+		{
+			name:    "ExecuteQuery",
+			query:   "fail_query",
+			exec:    func(s adbc.Statement) error { _, _, err := s.ExecuteQuery(context.Background()); return err },
+			wantErr: "simulated query failure",
+		},
+		{
+			name:    "ExecuteUpdate",
+			query:   "fail_update",
+			exec:    func(s adbc.Statement) error { _, err := s.ExecuteUpdate(context.Background()); return err },
+			wantErr: "simulated update failure",
+		},
+		{
+			name:    "ExecutePartitions",
+			query:   "fail_query",
+			exec:    func(s adbc.Statement) error { _, _, _, err := s.ExecutePartitions(context.Background()); return err },
+			wantErr: "simulated query failure",
+		},
+		{
+			name:        "ExecutePartitionsIncrementalError",
+			query:       "fail_poll",
+			incremental: true,
+			exec:        func(s adbc.Statement) error { _, _, _, err := s.ExecutePartitions(context.Background()); return err },
+			wantErr:     "simulated poll failure",
+		},
+	}
+
+	for _, tc := range cases {
+		suite.Run(tc.name, func() {
+			suite.srv.Reset()
+			stmt := suite.newStmt()
+			defer validation.CheckedClose(suite.T(), stmt)
+
+			if tc.incremental {
+				suite.Require().NoError(stmt.SetOption(adbc.OptionKeyIncremental, adbc.OptionValueEnabled))
+			}
+			suite.Require().NoError(stmt.SetSqlQuery(tc.query))
+			suite.bindBatch(stmt, alloc, 1, 2)
+
+			suite.Require().ErrorContains(tc.exec(stmt), tc.wantErr)
+			suite.Equal(0, suite.srv.OpenHandleCount())
+			alloc.AssertSize(suite.T(), 0)
+		})
+	}
+}
+
+func (suite *ImplicitPrepareTests) TestImplicitPrepareIsUpdateAndIncrementalPoll() {
+	alloc := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer alloc.AssertSize(suite.T(), 0)
+
+	suite.Run("ExecuteUpdateClosesImmediately", func() {
+		suite.srv.Reset()
+		stmt := suite.newStmt()
+		defer validation.CheckedClose(suite.T(), stmt)
+
+		suite.Require().NoError(stmt.SetSqlQuery("update_ok"))
+		suite.bindBatch(stmt, alloc, 10, 20)
+		suite.assertUpdateRows(stmt, 2)
+		suite.Equal(0, suite.srv.OpenHandleCount())
+		alloc.AssertSize(suite.T(), 0)
+	})
+
+	suite.Run("IsUpdateViaExecuteQuery", func() {
+		suite.srv.Reset()
+		stmt := suite.newStmt()
+		defer validation.CheckedClose(suite.T(), stmt)
+
+		suite.Require().NoError(stmt.SetSqlQuery("is_update_ok"))
+		suite.bindBatch(stmt, alloc, 10, 20)
+
+		rdr, nrec, err := stmt.ExecuteQuery(context.Background())
+		suite.Require().NoError(err)
+		suite.EqualValues(2, nrec)
+		suite.False(rdr.Next())
+		rdr.Release()
+		suite.Equal(0, suite.srv.OpenHandleCount())
+		alloc.AssertSize(suite.T(), 0)
+	})
+
+	suite.Run("IncrementalPollMultiRound", func() {
+		suite.srv.Reset()
+		stmt := suite.newStmt()
+
+		suite.Require().NoError(stmt.SetOption(adbc.OptionKeyIncremental, adbc.OptionValueEnabled))
+		suite.Require().NoError(stmt.SetSqlQuery("poll_ok"))
+		suite.bindBatch(stmt, alloc, 10, 20)
+
+		// Round 1 prepares implicitly and returns a retry descriptor; round 2 polls it; round 3 completes.
+		suite.assertIncrementalParts(stmt, 1, 2)
+		suite.Equal(1, suite.srv.OpenHandleCount())
+		suite.assertIncrementalParts(stmt, 1, 2)
+		suite.Equal(1, suite.srv.OpenHandleCount())
+		suite.assertIncrementalParts(stmt, 0, 2)
+
+		snap := suite.srv.snapshot()
+		suite.Equal(1, snap.prepareCount)
+		suite.Equal(1, snap.pollPreparedCount)
+		suite.Equal(1, snap.pollRetryCount)
+
+		suite.closeAndAssertClean(stmt, alloc)
+	})
+}
+
+func (suite *ImplicitPrepareTests) TestImplicitPreparePersistsOwnershipAcrossExecutions() {
+	alloc := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer alloc.AssertSize(suite.T(), 0)
+	ctx := context.Background()
+
+	suite.Run("SubsequentQueryFailureClosesHandle", func() {
+		suite.srv.Reset()
+		stmt := suite.newStmt()
+		defer validation.CheckedClose(suite.T(), stmt)
+
+		suite.Require().NoError(stmt.SetSqlQuery("fail_second_query"))
+		suite.bindBatch(stmt, alloc, 1, 2)
+		suite.assertQueryRows(stmt, 2)
+		suite.Equal(1, suite.srv.OpenHandleCount())
+		suite.assertExplicitPrepared(stmt, false)
+
+		suite.bindBatch(stmt, alloc, 3)
+		_, _, err := stmt.ExecuteQuery(ctx)
+		suite.Require().ErrorContains(err, "simulated second query failure")
+		suite.Equal(0, suite.srv.OpenHandleCount())
+		alloc.AssertSize(suite.T(), 0)
+	})
+
+	suite.Run("SubsequentExecuteUpdateClosesHandle", func() {
+		suite.srv.Reset()
+		stmt := suite.newStmt()
+		defer validation.CheckedClose(suite.T(), stmt)
+
+		suite.Require().NoError(stmt.SetSqlQuery("select_ok"))
+		suite.bindBatch(stmt, alloc, 1, 2)
+		suite.assertQueryRows(stmt, 2)
+		suite.Equal(1, suite.srv.OpenHandleCount())
+
+		suite.bindBatch(stmt, alloc, 3, 4, 5)
+		suite.assertUpdateRows(stmt, 3)
+		suite.Equal(0, suite.srv.OpenHandleCount())
+		alloc.AssertSize(suite.T(), 0)
+	})
+
+	suite.Run("ExplicitPreparePromotesImplicitHandle", func() {
+		suite.srv.Reset()
+		stmt := suite.newStmt()
+
+		suite.Require().NoError(stmt.SetSqlQuery("fail_second_query"))
+		suite.bindBatch(stmt, alloc, 1, 2)
+		suite.assertQueryRows(stmt, 2)
+		suite.Equal(1, suite.srv.OpenHandleCount())
+
+		suite.Require().NoError(stmt.Prepare(ctx))
+		suite.Equal(1, suite.srv.snapshot().prepareCount)
+		suite.assertExplicitPrepared(stmt, true)
+
+		suite.bindBatch(stmt, alloc, 3)
+		_, _, err := stmt.ExecuteQuery(ctx)
+		suite.Require().ErrorContains(err, "simulated second query failure")
+		suite.Equal(1, suite.srv.OpenHandleCount())
+
+		suite.closeAndAssertClean(stmt, alloc)
+	})
+
+	suite.Run("ExecuteSchemaUsesStatementQueryAcrossTransactions", func() {
+		suite.srv.Reset()
+		defer suite.beginManualTxn()()
+		stmt := suite.newStmt()
+
+		suite.Require().NoError(stmt.SetSqlQuery("select_ok"))
+		suite.bindBatch(stmt, alloc, 1, 2)
+		suite.assertQueryRows(stmt, 2)
+
+		execSchema := stmt.(adbc.StatementExecuteSchema)
+		sc, err := execSchema.ExecuteSchema(ctx)
+		suite.Require().NoError(err)
+		suite.Require().Equal(1, sc.NumFields())
+		suite.Equal("rows", sc.Field(0).Name)
+
+		suite.Require().NoError(suite.cnxn.Commit(ctx))
+		sc, err = execSchema.ExecuteSchema(ctx)
+		suite.Require().NoError(err)
+		suite.Require().Equal(1, sc.NumFields())
+
+		suite.assertTxnSequence(suite.srv.snapshot().stmtSchemaTxns, true, true)
+		suite.closeAndAssertClean(stmt, alloc)
+	})
+}
+
+func (suite *ImplicitPrepareTests) TestImplicitPrepareCleanupBoundedTimeout() {
+	alloc := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer alloc.AssertSize(suite.T(), 0)
+
+	suite.Run("CancelledQueryClosesHandleViaDetachedContext", func() {
+		suite.srv.Reset()
+		stmt := suite.newStmt()
+		defer validation.CheckedClose(suite.T(), stmt)
+
+		suite.Require().NoError(stmt.SetSqlQuery("block_query"))
+		suite.bindBatch(stmt, alloc, 1, 2)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+
+		_, _, err := stmt.ExecuteQuery(ctx)
+		var adbcErr adbc.Error
+		suite.Require().ErrorAs(err, &adbcErr)
+		suite.Equal(adbc.StatusTimeout, adbcErr.Code)
+		suite.Equal(0, suite.srv.OpenHandleCount())
+		alloc.AssertSize(suite.T(), 0)
+	})
+
+	suite.Run("CallerContextInterruptsUpdateCleanup", func() {
+		suite.srv.Reset()
+		suite.srv.setCloseBehavior(nil, true)
+		defer suite.srv.setCloseBehavior(nil, false)
+
+		stmt := suite.newStmt()
+		defer validation.CheckedClose(suite.T(), stmt)
+
+		suite.Require().NoError(stmt.SetSqlQuery("update_ok"))
+		suite.bindBatch(stmt, alloc, 1, 2)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+
+		start := time.Now()
+		nrec, err := stmt.ExecuteUpdate(ctx)
+		elapsed := time.Since(start)
+
+		suite.Require().NoError(err)
+		suite.EqualValues(2, nrec)
+		suite.Less(elapsed, 2*time.Second)
+		alloc.AssertSize(suite.T(), 0)
+	})
+}
+
+func (suite *ImplicitPrepareTests) TestImplicitPrepareCloseFailureLogsWithoutFailingWrites() {
+	alloc := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer alloc.AssertSize(suite.T(), 0)
+
+	var logBuf bytes.Buffer
+	db, err := driver.NewDriver(memory.DefaultAllocator).NewDatabase(map[string]string{
+		adbc.OptionKeyURI: "grpc+tcp://" + suite.s.Addr().String(),
+	})
+	suite.Require().NoError(err)
+	defer validation.CheckedClose(suite.T(), db)
+
+	db.(adbc.DatabaseLogging).SetLogger(slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	cnxn, err := db.Open(context.Background())
+	suite.Require().NoError(err)
+	defer validation.CheckedClose(suite.T(), cnxn)
+
+	suite.srv.setCloseBehavior(status.Error(codes.Unavailable, "simulated close failure"), false)
+	defer suite.srv.setCloseBehavior(nil, false)
+
+	cases := []struct {
+		name  string
+		query string
+		run   func(adbc.Statement)
+	}{
+		{
+			name:  "ExecuteUpdate",
+			query: "update_ok",
+			run: func(stmt adbc.Statement) {
+				defer validation.CheckedClose(suite.T(), stmt)
+				suite.assertUpdateRows(stmt, 2)
+			},
+		},
+		{
+			name:  "IsUpdateViaExecuteQuery",
+			query: "is_update_ok",
+			run: func(stmt adbc.Statement) {
+				defer validation.CheckedClose(suite.T(), stmt)
+				rdr, nrec, err := stmt.ExecuteQuery(context.Background())
+				suite.Require().NoError(err)
+				suite.Require().NotNil(rdr)
+				suite.EqualValues(2, nrec)
+				suite.False(rdr.Next())
+				rdr.Release()
+			},
+		},
+		{
+			name:  "CloseImplicitHandle",
+			query: "select_ok",
+			run: func(stmt adbc.Statement) {
+				suite.assertQueryRows(stmt, 2)
+				suite.Require().NoError(stmt.Close())
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		suite.Run(tc.name, func() {
+			logBuf.Reset()
+			stmt := suite.newStmt(cnxn)
+			suite.Require().NoError(stmt.SetSqlQuery(tc.query))
+			suite.bindBatch(stmt, alloc, 10, 20)
+			tc.run(stmt)
+			alloc.AssertSize(suite.T(), 0)
+			suite.Contains(logBuf.String(), "failed to close prepared statement")
+			suite.Contains(logBuf.String(), "simulated close failure")
+		})
+	}
+}
+
+func (suite *ImplicitPrepareTests) TestIncrementalSettersRejectBeforeClosingHandle() {
+	alloc := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer alloc.AssertSize(suite.T(), 0)
+	ctx := context.Background()
+
+	stmt := suite.newStmt()
+	suite.Require().NoError(stmt.SetOption(adbc.OptionKeyIncremental, adbc.OptionValueEnabled))
+	suite.Require().NoError(stmt.SetSqlQuery("poll_ok"))
+	suite.bindBatch(stmt, alloc, 10, 20)
+
+	suite.assertIncrementalParts(stmt, 1, 2)
+	suite.Equal(1, suite.srv.OpenHandleCount())
+
+	for _, err := range []error{
+		stmt.SetSqlQuery("select_ok"),
+		stmt.SetSubstraitPlan([]byte("plan")),
+		stmt.SetOption(adbc.OptionKeyIngestTargetTable, "tbl"),
+	} {
+		var adbcErr adbc.Error
+		suite.Require().ErrorAs(err, &adbcErr)
+		suite.Equal(adbc.StatusInvalidState, adbcErr.Code)
+		suite.Equal(1, suite.srv.OpenHandleCount())
+	}
+
+	// Unbinding makes Prepare need a fresh handle; Prepare must reject before closing the active handle.
+	suite.Require().NoError(stmt.Bind(ctx, nil))
+	var adbcErr adbc.Error
+	suite.Require().ErrorAs(stmt.Prepare(ctx), &adbcErr)
+	suite.Equal(adbc.StatusInvalidState, adbcErr.Code)
+	suite.Equal(1, suite.srv.OpenHandleCount())
+	suite.Equal(1, suite.srv.snapshot().prepareCount)
+
+	// Rejected setters and Prepare must leave the active incremental poll intact.
+	suite.assertIncrementalParts(stmt, 1, 2)
+	suite.assertIncrementalParts(stmt, 0, 2)
+	suite.closeAndAssertClean(stmt, alloc)
+}
+
+func (suite *ImplicitPrepareTests) TestTransactionChangeRepreparesHandles() {
+	alloc := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer alloc.AssertSize(suite.T(), 0)
+	ctx := context.Background()
+
+	suite.Run("ExplicitPrepareAcrossCommitRollbackAndAutocommit", func() {
+		suite.srv.Reset()
+		defer suite.beginManualTxn()()
+		stmt := suite.newStmt()
+
+		suite.Require().NoError(stmt.SetSqlQuery("select_ok"))
+		suite.Require().NoError(stmt.Prepare(ctx))
+		suite.bindBatch(stmt, alloc, 1, 2)
+		suite.assertQueryRows(stmt, 2)
+		suite.Equal(1, suite.srv.OpenHandleCount())
+
+		// Commit starts a new transaction; Prepare refreshes and preserves the existing binding.
+		suite.Require().NoError(suite.cnxn.Commit(ctx))
+		suite.Require().NoError(stmt.Prepare(ctx))
+		suite.assertQueryRows(stmt, 2)
+		suite.Equal(1, suite.srv.OpenHandleCount())
+
+		// Rollback starts another transaction; binding before Prepare transfers into the new handle.
+		suite.Require().NoError(suite.cnxn.Rollback(ctx))
+		suite.bindBatch(stmt, alloc, 99)
+		suite.Require().NoError(stmt.Prepare(ctx))
+		suite.assertQueryRows(stmt, 1)
+		suite.Equal(1, suite.srv.OpenHandleCount())
+
+		// Autocommit clears the transaction; Prepare refreshes again.
+		suite.setAutoCommit(adbc.OptionValueEnabled)
+		suite.Require().NoError(stmt.Prepare(ctx))
+		suite.assertQueryRows(stmt, 1)
+		suite.Equal(1, suite.srv.OpenHandleCount())
+
+		suite.assertTxnSequence(suite.srv.snapshot().preparedTxns, true, true, true, false)
+		suite.closeAndAssertClean(stmt, alloc)
+	})
+
+	suite.Run("ImplicitQueryAcrossCommitRollbackAndAutocommit", func() {
+		suite.srv.Reset()
+		defer suite.beginManualTxn()()
+		stmt := suite.newStmt()
+
+		suite.Require().NoError(stmt.SetSqlQuery("select_ok"))
+		suite.bindBatch(stmt, alloc, 1, 2)
+		suite.assertQueryRows(stmt, 2)
+		suite.Equal(1, suite.srv.OpenHandleCount())
+
+		suite.Require().NoError(suite.cnxn.Commit(ctx))
+		suite.assertQueryRows(stmt, 2)
+		suite.Equal(1, suite.srv.OpenHandleCount())
+
+		suite.Require().NoError(suite.cnxn.Rollback(ctx))
+		suite.bindBatch(stmt, alloc, 7)
+		suite.assertQueryRows(stmt, 1)
+		suite.Equal(1, suite.srv.OpenHandleCount())
+
+		suite.setAutoCommit(adbc.OptionValueEnabled)
+		suite.assertQueryRows(stmt, 1)
+		suite.Equal(1, suite.srv.OpenHandleCount())
+
+		// Transaction change + unbind closes the stale implicit handle and executes directly.
+		suite.setAutoCommit(adbc.OptionValueDisabled)
+		suite.Require().NoError(stmt.Bind(ctx, nil))
+		alloc.AssertSize(suite.T(), 0)
+		suite.assertQueryRows(stmt, 0)
+		suite.Equal(0, suite.srv.OpenHandleCount())
+
+		snap := suite.srv.snapshot()
+		suite.assertTxnSequence(snap.preparedTxns, true, true, true, false)
+		suite.assertTxnSequence(snap.stmtQueryTxns, true)
+		suite.closeAndAssertClean(stmt, alloc)
+	})
+
+	suite.Run("ExplicitHandleRefreshesOnDirectExecuteAcrossTransactions", func() {
+		suite.srv.Reset()
+		defer suite.beginManualTxn()()
+		stmt := suite.newStmt()
+
+		suite.Require().NoError(stmt.SetSqlQuery("select_ok"))
+		suite.Require().NoError(stmt.Prepare(ctx))
+		suite.bindBatch(stmt, alloc, 1, 2)
+		suite.assertQueryRows(stmt, 2)
+		suite.Equal(1, suite.srv.OpenHandleCount())
+
+		suite.Require().NoError(suite.cnxn.Commit(ctx))
+		suite.assertQueryRows(stmt, 2)
+		suite.Equal(1, suite.srv.OpenHandleCount())
+		suite.assertExplicitPrepared(stmt, true)
+
+		suite.Require().NoError(suite.cnxn.Rollback(ctx))
+		suite.assertUpdateRows(stmt, 2)
+		suite.Equal(1, suite.srv.OpenHandleCount())
+		suite.assertExplicitPrepared(stmt, true)
+
+		suite.setAutoCommit(adbc.OptionValueEnabled)
+		suite.assertPartitionRows(stmt, 2)
+		suite.Equal(1, suite.srv.OpenHandleCount())
+		suite.assertExplicitPrepared(stmt, true)
+
+		suite.assertTxnSequence(suite.srv.snapshot().preparedTxns, true, true, true, false)
+		suite.closeAndAssertClean(stmt, alloc)
+	})
+
+	suite.Run("ExplicitUnboundHandleRefreshesOnDirectExecuteAcrossTransactions", func() {
+		suite.srv.Reset()
+		defer suite.beginManualTxn()()
+		stmt := suite.newStmt()
+
+		suite.Require().NoError(stmt.SetSqlQuery("select_ok"))
+		suite.Require().NoError(stmt.Prepare(ctx))
+		suite.assertQueryRows(stmt, 0)
+		suite.Equal(1, suite.srv.OpenHandleCount())
+
+		suite.Require().NoError(suite.cnxn.Commit(ctx))
+		suite.assertQueryRows(stmt, 0)
+		suite.Equal(1, suite.srv.OpenHandleCount())
+		suite.assertExplicitPrepared(stmt, true)
+
+		snap := suite.srv.snapshot()
+		suite.assertTxnSequence(snap.preparedTxns, true, true)
+		suite.Empty(snap.stmtQueryTxns)
+		suite.closeAndAssertClean(stmt, alloc)
+	})
+
+	suite.Run("PromotedHandleRefreshesOnDirectExecuteAfterCommit", func() {
+		suite.srv.Reset()
+		defer suite.beginManualTxn()()
+		stmt := suite.newStmt()
+
+		suite.Require().NoError(stmt.SetSqlQuery("fail_second_query"))
+		suite.bindBatch(stmt, alloc, 1, 2)
+		suite.assertQueryRows(stmt, 2)
+
+		suite.Require().NoError(stmt.Prepare(ctx))
+		suite.Equal(1, suite.srv.snapshot().prepareCount)
+
+		suite.Require().NoError(suite.cnxn.Commit(ctx))
+		suite.assertQueryRows(stmt, 2)
+		suite.Equal(1, suite.srv.OpenHandleCount())
+		suite.assertExplicitPrepared(stmt, true)
+
+		// A subsequent execution error must not close the refreshed explicit handle.
+		_, _, err := stmt.ExecuteQuery(ctx)
+		suite.Require().ErrorContains(err, "simulated second query failure")
+		suite.Equal(1, suite.srv.OpenHandleCount())
+
+		suite.assertTxnSequence(suite.srv.snapshot().preparedTxns, true, true)
+		suite.closeAndAssertClean(stmt, alloc)
+	})
+
+	suite.Run("ExplicitHandleTransientRefreshFailurePreservesOwnership", func() {
+		defer suite.beginManualTxn()()
+		transientErr := status.Error(codes.Unavailable, "transient prepare failure")
+
+		suite.Run("BoundExplicitHandle", func() {
+			suite.srv.Reset()
+			stmt := suite.newStmt()
+
+			suite.Require().NoError(stmt.SetSqlQuery("fail_second_query"))
+			suite.Require().NoError(stmt.Prepare(ctx))
+			suite.bindBatch(stmt, alloc, 1, 2)
+			suite.assertQueryRows(stmt, 2)
+			suite.Equal(1, suite.srv.OpenHandleCount())
+
+			suite.Require().NoError(suite.cnxn.Commit(ctx))
+			suite.srv.setFailNextPrepare(transientErr)
+			_, _, err := stmt.ExecuteQuery(ctx)
+			suite.Require().ErrorContains(err, "transient prepare failure")
+			suite.Equal(1, suite.srv.OpenHandleCount())
+			suite.assertExplicitPrepared(stmt, true)
+
+			// Retry refreshes into an explicit handle and keeps the bound batch.
+			suite.assertQueryRows(stmt, 2)
+			suite.Equal(1, suite.srv.OpenHandleCount())
+			suite.assertExplicitPrepared(stmt, true)
+
+			// Subsequent execution error keeps the explicit handle and bound batch intact.
+			_, _, err = stmt.ExecuteQuery(ctx)
+			suite.Require().ErrorContains(err, "simulated second query failure")
+			suite.Equal(1, suite.srv.OpenHandleCount())
+
+			suite.assertUpdateRows(stmt, 2)
+			suite.Equal(1, suite.srv.OpenHandleCount())
+			suite.closeAndAssertClean(stmt, alloc)
+		})
+
+		suite.Run("UnboundExplicitHandle", func() {
+			suite.srv.Reset()
+			stmt := suite.newStmt()
+
+			suite.Require().NoError(stmt.SetSqlQuery("select_ok"))
+			suite.Require().NoError(stmt.Prepare(ctx))
+			suite.assertQueryRows(stmt, 0)
+			suite.Equal(1, suite.srv.OpenHandleCount())
+
+			suite.Require().NoError(suite.cnxn.Commit(ctx))
+			suite.srv.setFailNextPrepare(transientErr)
+			_, _, err := stmt.ExecuteQuery(ctx)
+			suite.Require().ErrorContains(err, "transient prepare failure")
+			suite.Equal(1, suite.srv.OpenHandleCount())
+			suite.assertExplicitPrepared(stmt, true)
+
+			// Retry refreshes into an explicit handle rather than falling back to unprepared execution.
+			suite.assertQueryRows(stmt, 0)
+			suite.Equal(1, suite.srv.OpenHandleCount())
+			suite.assertExplicitPrepared(stmt, true)
+
+			// Direct Prepare hitting a transient failure after Rollback also keeps explicit ownership.
+			suite.Require().NoError(suite.cnxn.Rollback(ctx))
+			suite.srv.setFailNextPrepare(transientErr)
+			suite.Require().ErrorContains(stmt.Prepare(ctx), "transient prepare failure")
+			suite.Equal(1, suite.srv.OpenHandleCount())
+			suite.assertExplicitPrepared(stmt, true)
+
+			suite.Require().NoError(stmt.Prepare(ctx))
+			suite.assertQueryRows(stmt, 0)
+			suite.Equal(1, suite.srv.OpenHandleCount())
+
+			snap := suite.srv.snapshot()
+			suite.assertTxnSequence(snap.preparedTxns, true, true, true)
+			suite.Empty(snap.stmtQueryTxns)
+			suite.closeAndAssertClean(stmt, alloc)
+		})
+	})
+}
+
+func (suite *ImplicitPrepareTests) TestImplicitPrepareUnbindWithoutTransactionChange() {
+	alloc := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer alloc.AssertSize(suite.T(), 0)
+	ctx := context.Background()
+
+	directCases := []struct {
+		name        string
+		useStream   bool
+		initByParts bool
+		afterUnbind string
+	}{
+		{name: "BindNilExecuteQuery", afterUnbind: "query"},
+		{name: "BindStreamNilExecuteQuery", useStream: true, afterUnbind: "query"},
+		{name: "BindNilExecuteUpdate", afterUnbind: "update"},
+		{name: "BindStreamNilExecutePartitions", useStream: true, initByParts: true, afterUnbind: "partitions"},
+	}
+
+	for _, tc := range directCases {
+		suite.Run(tc.name, func() {
+			suite.srv.Reset()
+			stmt := suite.newStmt()
+			suite.Require().NoError(stmt.SetSqlQuery("select_ok"))
+
+			if tc.useStream {
+				b := makeInt64Batch(alloc, 1, 2)
+				stream, err := array.NewRecordReader(b.Schema(), []arrow.RecordBatch{b})
+				suite.Require().NoError(err)
+				b.Release()
+				suite.Require().NoError(stmt.BindStream(ctx, stream))
+				stream.Release()
+			} else {
+				suite.bindBatch(stmt, alloc, 1, 2)
+			}
+
+			if tc.initByParts {
+				suite.assertPartitionRows(stmt, 2)
+			} else {
+				suite.assertQueryRows(stmt, 2)
+			}
+			suite.Equal(1, suite.srv.OpenHandleCount())
+
+			if tc.useStream {
+				suite.Require().NoError(stmt.BindStream(ctx, nil))
+			} else {
+				suite.Require().NoError(stmt.Bind(ctx, nil))
+			}
+			alloc.AssertSize(suite.T(), 0)
+
+			switch tc.afterUnbind {
+			case "query":
+				suite.assertQueryRows(stmt, 0)
+			case "update":
+				suite.assertUpdateRows(stmt, 0)
+			case "partitions":
+				suite.assertPartitionRows(stmt, 0)
+			}
+			suite.Equal(0, suite.srv.OpenHandleCount())
+
+			snap := suite.srv.snapshot()
+			suite.Equal(1, snap.prepareCount)
+			if tc.afterUnbind == "update" {
+				suite.Len(snap.stmtUpdateTxns, 1)
+			} else {
+				suite.Len(snap.stmtQueryTxns, 1)
+			}
+			suite.closeAndAssertClean(stmt, alloc)
+		})
+	}
+
+	suite.Run("BindNilThenPrepareDiscardsStaleImplicitHandle", func() {
+		suite.srv.Reset()
+		stmt := suite.newStmt()
+		suite.Require().NoError(stmt.SetSqlQuery("select_ok"))
+		suite.bindBatch(stmt, alloc, 1, 2)
+		suite.assertQueryRows(stmt, 2)
+		suite.Equal(1, suite.srv.OpenHandleCount())
+
+		suite.Require().NoError(stmt.Bind(ctx, nil))
+		alloc.AssertSize(suite.T(), 0)
+
+		suite.Require().NoError(stmt.Prepare(ctx))
+		suite.Equal(1, suite.srv.OpenHandleCount())
+		suite.Equal(2, suite.srv.snapshot().prepareCount)
+		suite.assertQueryRows(stmt, 0)
+		suite.closeAndAssertClean(stmt, alloc)
+	})
+
+	suite.Run("EmptyBatchRefreshesImplicitHandle", func() {
+		suite.srv.Reset()
+		stmt := suite.newStmt()
+		suite.Require().NoError(stmt.SetSqlQuery("select_ok"))
+		suite.bindBatch(stmt, alloc, 1, 2)
+		suite.assertQueryRows(stmt, 2)
+
+		suite.bindBatch(stmt, alloc)
+		suite.assertQueryRows(stmt, 0)
+		suite.Equal(1, suite.srv.OpenHandleCount())
+		suite.Equal(2, suite.srv.snapshot().prepareCount)
+		suite.closeAndAssertClean(stmt, alloc)
+	})
+}
+
+func (suite *ImplicitPrepareTests) TestImplicitPrepareIncrementalPollRetryKeepsHandleAlive() {
+	alloc := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer alloc.AssertSize(suite.T(), 0)
+
+	suite.srv.Reset()
+	stmt := suite.newStmt()
+	suite.Require().NoError(stmt.SetOption(adbc.OptionKeyIncremental, adbc.OptionValueEnabled))
+	suite.Require().NoError(stmt.SetSqlQuery("poll_zero_then_unavailable"))
+	suite.bindBatch(stmt, alloc, 10, 20)
+
+	// First call gets a retry descriptor with 0 endpoints, then hits Unavailable on the internal follow-up poll.
+	_, _, _, err := stmt.ExecutePartitions(context.Background())
+	suite.Require().ErrorContains(err, "temporarily unavailable")
+	suite.Equal(1, suite.srv.OpenHandleCount())
+
+	// Retry must reuse the live handle and recover via the retained retry descriptor.
+	suite.assertIncrementalParts(stmt, 1, 2)
+	suite.assertIncrementalParts(stmt, 0, 2)
+
+	snap := suite.srv.snapshot()
+	suite.Equal(1, snap.prepareCount)
+	suite.Equal(1, snap.pollPreparedCount)
+	suite.Equal(1, snap.pollRetryCount)
+	suite.closeAndAssertClean(stmt, alloc)
+}
+
+func TestImplicitPrepare(t *testing.T) {
+	suite.Run(t, &ImplicitPrepareTests{})
 }
