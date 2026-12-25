@@ -235,6 +235,8 @@ gboolean gadbc_connection_set_read_only(GADBCConnection* connection, gboolean re
 GADBC_AVAILABLE_IN_0_4
 gboolean gadbc_connection_set_isolation_level(GADBCConnection* connection,
                                               GADBCIsolationLevel level, GError** error);
+GADBC_AVAILABLE_IN_1_14
+gchar* gadbc_connection_get_current_catalog(GADBCConnection* connection, GError** error);
 GADBC_AVAILABLE_IN_0_1
 gboolean gadbc_connection_init(GADBCConnection* connection, GADBCDatabase* database,
                                GError** error);
