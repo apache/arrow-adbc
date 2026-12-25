@@ -88,6 +88,21 @@ if typing.TYPE_CHECKING:
 
     from ._reader import AdbcRecordBatchReader
 
+    # Structural types for the Arrow PyCapsule Interface.
+    # https://arrow.apache.org/docs/format/CDataInterface/PyCapsuleInterface.html
+
+    class _ArrowArrayExportable(typing.Protocol):
+        def __arrow_c_array__(
+            self,
+            requested_schema: Optional[CapsuleType] = None,
+        ): ...
+
+    class _ArrowStreamExportable(typing.Protocol):
+        def __arrow_c_stream__(
+            self,
+            requested_schema: Optional[CapsuleType] = None,
+        ): ...
+
 # ----------------------------------------------------------
 # Globals
 
@@ -1104,6 +1119,8 @@ class Cursor(_Closeable):
             "pyarrow.RecordBatch",
             "pyarrow.Table",
             "pyarrow.RecordBatchReader",
+            "_ArrowArrayExportable",
+            "_ArrowStreamExportable",
             "CapsuleType",
         ],
         mode: Literal["append", "create", "replace", "create_append"] = "create",
