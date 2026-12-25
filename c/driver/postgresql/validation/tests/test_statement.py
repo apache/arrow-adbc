@@ -15,8 +15,13 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import math
+
 import adbc_drivers_validation.tests.statement as test_statement
+import pyarrow
 import pytest
+
+import adbc_driver_manager
 
 from . import postgresql
 
@@ -34,3 +39,38 @@ class TestStatement(test_statement.TestStatement):
                 "test provides no REFRESH TABLE hook"
             )
         super().test_rows_affected(driver, conn)
+
+    @pytest.mark.parametrize("use_copy", ["true", "false"])
+    def test_numeric_options(self, driver, conn, use_copy) -> None:
+        if isinstance(driver, (postgresql.CedarDBQuirks, postgresql.CrateDBQuirks)):
+            pytest.skip("vendor rejects NUMERIC NaN")
+        if isinstance(driver, postgresql.CockroachDBQuirks) and use_copy == "true":
+            pytest.skip("CockroachDB does not support binary COPY TO")
+        prefix = "adbc.postgresql.query."
+        conn.adbc_connection.set_options(**{prefix + "number_type": "float64"})
+        with conn.cursor() as inherited, conn.cursor() as overridden:
+            for cur in (inherited, overridden):
+                cur.adbc_statement.set_options(**{"adbc.postgresql.use_copy": use_copy})
+            overridden.adbc_statement.set_options(
+                **{
+                    prefix + "number_type": "decimal",
+                    prefix + "number_unbounded_type": "float64",
+                }
+            )
+            query = "SELECT 'NaN'::numeric(9,2) AS fixed, 'NaN'::numeric AS unbounded"
+            inherited.execute(query)
+            fixed, unbounded = inherited.fetchone()
+            assert math.isnan(fixed)
+            assert unbounded == "nan"
+            with pytest.raises(
+                (adbc_driver_manager.Error, pyarrow.ArrowInvalid), match="NaN"
+            ):
+                overridden.execute(query)
+                overridden.fetchall()
+            overridden.adbc_statement.set_options(
+                **{prefix + "number_nan_behavior": "null"}
+            )
+            overridden.execute(query)
+            fixed, unbounded = overridden.fetchone()
+            assert fixed is None
+            assert math.isnan(unbounded)
