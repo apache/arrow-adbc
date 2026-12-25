@@ -81,7 +81,7 @@ An
 adbcsqlite()
 #> <adbcsqlite_driver_sqlite> List of 4
 #>  $ load_flags      : int 15
-#>  $ driver_init_func:Class 'adbc_driver_init_func' <pointer: 0x7f4d7c62ba30> 
+#>  $ driver_init_func:Class 'adbc_driver_init_func' <pointer: 0x7ff2b4553a30> 
 #>  $ .child_count    : int 0
 #>  $ version         : int 1001000
 ```
