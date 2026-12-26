@@ -90,7 +90,7 @@ jobs:
       - name: Get required Go version
         run: |
           (. ./.env && echo "GO_VERSION=${GO}") >> $GITHUB_ENV
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "${{ env.GO_VERSION }}"
           check-latest: true
@@ -102,17 +102,17 @@ jobs:
 
       # Windows on x64
       - name: Setup conda
-        uses: conda-incubator/setup-miniconda@8ee1f361103df19b6f8c8655fd3967a8ecb162d5  # v4.0.1
+        uses: conda-incubator/setup-miniconda@be893c923ea9cf1cf7cd510fbdde27c7e18cbdcb  # v4.1.0
         if: runner.os == 'Windows' && runner.arch == 'X64'
         with:
-          miniforge-version: latest
+          miniforge-version: 26.7.2-1
       - name: Install Dependencies
         if: runner.os == 'Windows' && runner.arch == 'X64'
         run: |
           conda install -c conda-forge --file ci/conda_env_cpp.txt
 
       # Windows on ARM
-      - uses: msys2/setup-msys2@66cd2cce69caa17b53920067426061ca1de3a884  # v2.32.0
+      - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c  # v2.34.0
         if: runner.os == 'Windows' && runner.arch != 'X64'
         id: msys2
         with:
@@ -231,13 +231,19 @@ jobs:
         env:
           RUST_BACKTRACE: "1"
         working-directory: rust
-        run: >
+        run: |
+          # cargo test does not put cdylibs where tests can load them
+          # (https://github.com/rust-lang/cargo/issues/8311)
+          cargo build --workspace
           cargo test --all-targets --workspace
       - name: Test (All Features)
         env:
           RUST_BACKTRACE: "1"
         working-directory: rust
-        run: >
+        run: |
+          # cargo test does not put cdylibs where tests can load them
+          # (https://github.com/rust-lang/cargo/issues/8311)
+          cargo build --all-features --workspace
           cargo test --all-targets --all-features --workspace
       - name: Doctests
         env:
@@ -272,3 +278,29 @@ jobs:
             echo "Checking package '$dir'"
             cargo msrv verify --manifest-path "$dir" || exit 1
           done
+
+  rust-miri:
+    name: miri
+    runs-on: ubuntu-latest
+    needs:
+      - rust
+    env:
+      CARGO_INCREMENTAL: 0
+      RUSTFLAGS: "-Adead_code" # TODO(alexandreyc): remove this line when implementation is complete
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: use nightly Rust
+        run: |
+          rustup toolchain install nightly --no-self-update --component miri
+          rustup default nightly
+      - name: adbc_ffi (miri)
+        working-directory: rust
+        run: |
+          cargo +nightly miri test -p adbc_ffi
+      - name: adbc_driver_manager (miri)
+        working-directory: rust
+        run: |
+          cargo +nightly miri test -p adbc_driver_manager --test cancellation --test exporter_cancellation

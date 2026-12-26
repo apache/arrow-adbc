@@ -22,6 +22,7 @@
 
 #include "connection.h"
 
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <cinttypes>
@@ -29,7 +30,6 @@
 #include <cstring>
 #include <memory>
 #include <optional>
-#include <sstream>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -44,6 +44,7 @@
 #include "driver/common/utils.h"
 #include "driver/framework/objects.h"
 #include "driver/framework/utility.h"
+#include "driver/framework/xdbc.h"
 #include "error.h"
 #include "postgres_util.h"
 #include "result_helper.h"
@@ -61,11 +62,19 @@ static const uint32_t kSupportedInfoCodes[] = {
     ADBC_INFO_VENDOR_NAME,          ADBC_INFO_VENDOR_VERSION,
     ADBC_INFO_DRIVER_NAME,          ADBC_INFO_DRIVER_VERSION,
     ADBC_INFO_DRIVER_ARROW_VERSION, ADBC_INFO_DRIVER_ADBC_VERSION,
+    ADBC_INFO_SQL_SCHEMA_TERM,      ADBC_INFO_SQL_CATALOG_TERM,
 };
 
-static const std::unordered_map<std::string, std::string> kPgTableTypes = {
-    {"table", "r"},       {"view", "v"},          {"materialized_view", "m"},
-    {"toast_table", "t"}, {"foreign_table", "f"}, {"partitioned_table", "p"}};
+static const std::vector<std::string> kPgTableTypes = {"TABLE",
+                                                       "VIEW",
+                                                       "MATERIALIZED VIEW",
+                                                       "FOREIGN TABLE",
+                                                       "PARTITIONED TABLE",
+                                                       "SYSTEM TABLE",
+                                                       "SYSTEM VIEW",
+                                                       "SYSTEM TOAST TABLE",
+                                                       "TEMPORARY TABLE",
+                                                       "TEMPORARY VIEW"};
 
 static const char* kCatalogQueryAll = "SELECT datname FROM pg_catalog.pg_database";
 
@@ -73,21 +82,17 @@ static const char* kCatalogQueryAll = "SELECT datname FROM pg_catalog.pg_databas
 // because it will always be the currently connected database.
 static const char* kSchemaQueryAll =
     "SELECT nspname FROM pg_catalog.pg_namespace WHERE "
-    "nspname !~ '^pg_' AND nspname <> 'information_schema'";
+    "NOT pg_catalog.pg_is_other_temp_schema(oid)";
 
-// Parameterized on schema_name, relkind
-// Note that when binding relkind as a string it must look like {"r", "v", ...}
-// (i.e., double quotes). Binding a binary list<string> element also works.
+// Parameterized on schema_name and relkind. Bind the kinds as a PostgreSQL array
+// literal, e.g. {"r","v"}.
 // Don't use pg_table_is_visible(): it is search_path-dependent and would hide tables
 // in non-current schemas even when GetObjects is called with a schema filter.
-static const char* kTablesQueryAll =
-    "SELECT c.relname, CASE c.relkind WHEN 'r' THEN 'table' WHEN 'v' THEN 'view' "
-    "WHEN 'm' THEN 'materialized view' WHEN 't' THEN 'TOAST table' "
-    "WHEN 'f' THEN 'foreign table' WHEN 'p' THEN 'partitioned table' END "
-    "AS reltype FROM pg_catalog.pg_class c "
-    "LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
-    "WHERE n.nspname = $1 AND c.relkind = "
-    "ANY($2)";
+static const char* kTablesQueryAll = R"sql(
+    SELECT c.relname, c.relkind FROM pg_catalog.pg_class c
+    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = $1 AND c.relkind = ANY($2)
+)sql";
 
 // Parameterized on schema_name, table_name
 static const char* kColumnsQueryAll =
@@ -99,7 +104,7 @@ static const char* kColumnsQueryAll =
     "INNER JOIN pg_catalog.pg_namespace AS nsp ON nsp.oid = cls.relnamespace "
     "INNER JOIN pg_catalog.pg_type AS typ ON attr.atttypid = typ.oid "
     "WHERE attr.attnum > 0 AND NOT attr.attisdropped "
-    "AND nsp.nspname LIKE $1 AND cls.relname LIKE $2";
+    "AND nsp.nspname = $1 AND cls.relname = $2";
 
 // Parameterized on schema_name, table_name
 static const char* kConstraintsQueryAll =
@@ -177,7 +182,7 @@ static const char* kConstraintsQueryAll =
 
 class PostgresGetObjectsHelper : public adbc::driver::GetObjectsHelper {
  public:
-  explicit PostgresGetObjectsHelper(PGconn* conn)
+  PostgresGetObjectsHelper(PGconn* conn, const std::atomic<bool>& cancelled)
       : current_database_(PQdb(conn)),
         all_catalogs_(conn, kCatalogQueryAll),
         some_catalogs_(conn, CatalogQuery()),
@@ -188,7 +193,8 @@ class PostgresGetObjectsHelper : public adbc::driver::GetObjectsHelper {
         all_columns_(conn, kColumnsQueryAll),
         some_columns_(conn, ColumnsQuery()),
         all_constraints_(conn, kConstraintsQueryAll),
-        some_constraints_(conn, ConstraintsQuery()) {}
+        some_constraints_(conn, ConstraintsQuery()),
+        cancelled_(cancelled) {}
 
   Status Load(adbc::driver::GetObjectsDepth depth,
               std::optional<std::string_view> catalog_filter,
@@ -201,10 +207,10 @@ class PostgresGetObjectsHelper : public adbc::driver::GetObjectsHelper {
 
   Status LoadCatalogs(std::optional<std::string_view> catalog_filter) override {
     if (catalog_filter.has_value()) {
-      UNWRAP_STATUS(some_catalogs_.Execute({std::string(*catalog_filter)}));
+      UNWRAP_STATUS(Execute(some_catalogs_, {std::string(*catalog_filter)}));
       next_catalog_ = some_catalogs_.Row(-1);
     } else {
-      UNWRAP_STATUS(all_catalogs_.Execute());
+      UNWRAP_STATUS(Execute(all_catalogs_));
       next_catalog_ = all_catalogs_.Row(-1);
     }
 
@@ -228,10 +234,10 @@ class PostgresGetObjectsHelper : public adbc::driver::GetObjectsHelper {
     }
 
     if (schema_filter.has_value()) {
-      UNWRAP_STATUS(some_schemas_.Execute({std::string(*schema_filter)}));
+      UNWRAP_STATUS(Execute(some_schemas_, {std::string(*schema_filter)}));
       next_schema_ = some_schemas_.Row(-1);
     } else {
-      UNWRAP_STATUS(all_schemas_.Execute());
+      UNWRAP_STATUS(Execute(all_schemas_));
       next_schema_ = all_schemas_.Row(-1);
     }
     return Status::Ok();
@@ -249,14 +255,31 @@ class PostgresGetObjectsHelper : public adbc::driver::GetObjectsHelper {
   Status LoadTables(std::string_view catalog, std::string_view schema,
                     std::optional<std::string_view> table_filter,
                     const std::vector<std::string_view>& table_types) override {
-    std::string table_types_bind = TableTypesArrayLiteral(table_types);
+    const bool system = schema == "pg_catalog" || schema == "information_schema";
+    const bool temporary = schema.substr(0, 8) == "pg_temp_";
+    std::string table_types_bind = "{";
+    selected_types_.clear();
+    for (const auto& type : kRelationKinds) {
+      const auto label = temporary ? type.temporary : (system ? type.system : type.label);
+      const auto matches = [&](std::string_view filter) {
+        return filter == label || filter == type.legacy || filter == type.old_display;
+      };
+      if (!table_types.empty() &&
+          std::none_of(table_types.begin(), table_types.end(), matches)) {
+        continue;
+      }
+      if (!selected_types_.empty()) table_types_bind += ",";
+      table_types_bind += type.kind;
+      selected_types_.emplace(type.kind, label);
+    }
+    table_types_bind += "}";
 
     if (table_filter.has_value()) {
-      UNWRAP_STATUS(some_tables_.Execute(
-          {std::string(schema), table_types_bind, std::string(*table_filter)}));
+      UNWRAP_STATUS(Execute(some_tables_, {std::string(schema), table_types_bind,
+                                           std::string(*table_filter)}));
       next_table_ = some_tables_.Row(-1);
     } else {
-      UNWRAP_STATUS(all_tables_.Execute({std::string(schema), table_types_bind}));
+      UNWRAP_STATUS(Execute(all_tables_, {std::string(schema), table_types_bind}));
       next_table_ = all_tables_.Row(-1);
     }
 
@@ -269,27 +292,27 @@ class PostgresGetObjectsHelper : public adbc::driver::GetObjectsHelper {
       return std::nullopt;
     }
 
-    return Table{next_table_[0].value(), next_table_[1].value()};
+    return Table{next_table_[0].value(), selected_types_.at(next_table_[1].value())};
   }
 
   Status LoadColumns(std::string_view catalog, std::string_view schema,
                      std::string_view table,
                      std::optional<std::string_view> column_filter) override {
     if (column_filter.has_value()) {
-      UNWRAP_STATUS(some_columns_.Execute(
-          {std::string(schema), std::string(table), std::string(*column_filter)}));
+      UNWRAP_STATUS(Execute(some_columns_, {std::string(schema), std::string(table),
+                                            std::string(*column_filter)}));
       next_column_ = some_columns_.Row(-1);
     } else {
-      UNWRAP_STATUS(all_columns_.Execute({std::string(schema), std::string(table)}));
+      UNWRAP_STATUS(Execute(all_columns_, {std::string(schema), std::string(table)}));
       next_column_ = all_columns_.Row(-1);
     }
 
     if (column_filter.has_value()) {
-      UNWRAP_STATUS(some_constraints_.Execute(
-          {std::string(schema), std::string(table), std::string(*column_filter)}))
+      UNWRAP_STATUS(Execute(some_constraints_, {std::string(schema), std::string(table),
+                                                std::string(*column_filter)}))
       next_constraint_ = some_constraints_.Row(-1);
     } else {
-      UNWRAP_STATUS(all_constraints_.Execute({std::string(schema), std::string(table)}));
+      UNWRAP_STATUS(Execute(all_constraints_, {std::string(schema), std::string(table)}));
       next_constraint_ = all_constraints_.Row(-1);
     }
 
@@ -360,7 +383,19 @@ class PostgresGetObjectsHelper : public adbc::driver::GetObjectsHelper {
     return out;
   }
 
+  Status CheckCancelled() const {
+    if (cancelled_.load()) {
+      return Status(ADBC_STATUS_CANCELLED, "[libpq] GetObjects cancelled");
+    }
+    return Status::Ok();
+  }
+
  private:
+  Status Execute(PqResultHelper& query, const std::vector<std::string>& params = {}) {
+    UNWRAP_STATUS(CheckCancelled());
+    return query.Execute(params);
+  }
+
   std::string current_database_;
 
   // Ready-to-Execute() queries
@@ -400,12 +435,12 @@ class PostgresGetObjectsHelper : public adbc::driver::GetObjectsHelper {
 
   // Parameterized on schema_name
   static std::string SchemaQuery() {
-    return std::string(kSchemaQueryAll) + " AND nspname = $1";
+    return std::string(kSchemaQueryAll) + " AND nspname LIKE $1";
   }
 
   // Parameterized on schema_name, relkind, table_name
   static std::string TablesQuery() {
-    return std::string(kTablesQueryAll) + " AND c.relname LIKE $3";
+    return std::string(kTablesQueryAll) + " AND relname LIKE $3";
   }
 
   // Parameterized on schema_name, table_name, column_name
@@ -418,39 +453,23 @@ class PostgresGetObjectsHelper : public adbc::driver::GetObjectsHelper {
     return std::string(kConstraintsQueryAll) + " WHERE conname LIKE $3";
   }
 
-  std::string TableTypesArrayLiteral(const std::vector<std::string_view>& table_types) {
-    std::stringstream table_types_bind;
-    table_types_bind << "{";
-    int table_types_bind_len = 0;
-
-    if (table_types.empty()) {
-      for (const auto& item : kPgTableTypes) {
-        if (table_types_bind_len > 0) {
-          table_types_bind << ", ";
-        }
-
-        table_types_bind << "\"" << item.second << "\"";
-        table_types_bind_len++;
-      }
-    } else {
-      for (auto type : table_types) {
-        const auto maybe_item = kPgTableTypes.find(std::string(type));
-        if (maybe_item == kPgTableTypes.end()) {
-          continue;
-        }
-
-        if (table_types_bind_len > 0) {
-          table_types_bind << ", ";
-        }
-
-        table_types_bind << "\"" << maybe_item->second << "\"";
-        table_types_bind_len++;
-      }
-    }
-
-    table_types_bind << "}";
-    return table_types_bind.str();
-  }
+  struct RelationKind {
+    std::string_view kind, legacy, old_display, label, system, temporary;
+  };
+  static constexpr RelationKind kRelationKinds[] = {
+      {"r", "table", "table", "TABLE", "SYSTEM TABLE", "TEMPORARY TABLE"},
+      {"v", "view", "view", "VIEW", "SYSTEM VIEW", "TEMPORARY VIEW"},
+      {"p", "partitioned_table", "partitioned table", "PARTITIONED TABLE",
+       "PARTITIONED TABLE", "TEMPORARY TABLE"},
+      {"f", "foreign_table", "foreign table", "FOREIGN TABLE", "FOREIGN TABLE",
+       "FOREIGN TABLE"},
+      {"m", "materialized_view", "materialized view", "MATERIALIZED VIEW",
+       "MATERIALIZED VIEW", "MATERIALIZED VIEW"},
+      {"t", "toast_table", "TOAST table", "SYSTEM TOAST TABLE", "SYSTEM TOAST TABLE",
+       "SYSTEM TOAST TABLE"},
+  };
+  std::unordered_map<std::string_view, std::string_view> selected_types_;
+  const std::atomic<bool>& cancelled_;
 };
 
 // A notice processor that does nothing with notices. In the future we can log
@@ -460,6 +479,17 @@ void SilentNoticeProcessor(void* /*arg*/, const char* /*message*/) {}
 }  // namespace
 
 AdbcStatusCode PostgresConnection::Cancel(struct AdbcError* error) {
+  cancelled_.store(true);
+#ifdef LIBPQ_HAS_ASYNC_CANCEL
+  std::lock_guard<std::mutex> lock(cancel_mutex_);
+  const int dispatched = PQcancelBlocking(cancel_);
+  if (!dispatched) {
+    InternalAdbcSetError(error, "[libpq] Failed to cancel operation: %s",
+                         PQcancelErrorMessage(cancel_));
+  }
+  PQcancelReset(cancel_);
+  if (!dispatched) return ADBC_STATUS_UNKNOWN;
+#else
   // > errbuf must be a char array of size errbufsize (the recommended size is
   // > 256 bytes).
   // https://www.postgresql.org/docs/current/libpq-cancel.html
@@ -470,6 +500,7 @@ AdbcStatusCode PostgresConnection::Cancel(struct AdbcError* error) {
     InternalAdbcSetError(error, "[libpq] Failed to cancel operation: %s", errbuf);
     return ADBC_STATUS_UNKNOWN;
   }
+#endif
   return ADBC_STATUS_OK;
 }
 
@@ -538,6 +569,12 @@ AdbcStatusCode PostgresConnection::GetInfo(struct AdbcConnection* connection,
 
   for (size_t i = 0; i < info_codes_length; i++) {
     switch (info_codes[i]) {
+      case ADBC_INFO_SQL_SCHEMA_TERM:
+        infos.push_back({info_codes[i], "schema"});
+        break;
+      case ADBC_INFO_SQL_CATALOG_TERM:
+        infos.push_back({info_codes[i], "database"});
+        break;
       case ADBC_INFO_VENDOR_NAME:
         infos.push_back({info_codes[i], std::string(VendorName())});
         break;
@@ -584,7 +621,8 @@ AdbcStatusCode PostgresConnection::GetObjects(
     struct AdbcConnection* connection, int c_depth, const char* catalog,
     const char* db_schema, const char* table_name, const char** table_type,
     const char* column_name, struct ArrowArrayStream* out, struct AdbcError* error) {
-  PostgresGetObjectsHelper helper(conn_);
+  cancelled_.store(false);
+  PostgresGetObjectsHelper helper(conn_, cancelled_);
 
   const auto catalog_filter =
       catalog ? std::make_optional(std::string_view(catalog)) : std::nullopt;
@@ -623,12 +661,17 @@ AdbcStatusCode PostgresConnection::GetObjects(
           .ToAdbc(error);
   }
 
+  RAISE_STATUS(error, helper.CheckCancelled());
   RAISE_ADBC(EnsureTransaction(error));
 
-  auto status = BuildGetObjects(&helper, depth, catalog_filter, schema_filter,
-                                table_filter, column_filter, table_type_filter, out);
+  nanoarrow::UniqueArrayStream stream;
+  auto status =
+      BuildGetObjects(&helper, depth, catalog_filter, schema_filter, table_filter,
+                      column_filter, table_type_filter, stream.get());
   RAISE_STATUS(error, helper.Close());
   RAISE_STATUS(error, status);
+  RAISE_STATUS(error, helper.CheckCancelled());
+  ArrowArrayStreamMove(stream.get(), out);
 
   return ADBC_STATUS_OK;
 }
@@ -1114,13 +1157,7 @@ AdbcStatusCode PostgresConnection::GetTableSchema(const char* catalog,
 AdbcStatusCode PostgresConnection::GetTableTypes(struct AdbcConnection* connection,
                                                  struct ArrowArrayStream* out,
                                                  struct AdbcError* error) {
-  std::vector<std::string> table_types;
-  table_types.reserve(kPgTableTypes.size());
-  for (auto const& table_type : kPgTableTypes) {
-    table_types.push_back(table_type.first);
-  }
-
-  RAISE_STATUS(error, adbc::driver::MakeTableTypesStream(table_types, out));
+  RAISE_STATUS(error, adbc::driver::MakeTableTypesStream(kPgTableTypes, out));
   return ADBC_STATUS_OK;
 }
 
@@ -1137,7 +1174,18 @@ AdbcStatusCode PostgresConnection::Init(struct AdbcDatabase* database,
 
   RAISE_ADBC(database_->Connect(&conn_, error));
 
+#ifdef LIBPQ_HAS_ASYNC_CANCEL
+  cancel_ = PQcancelCreate(conn_);
+  if (cancel_ && PQcancelStatus(cancel_) == CONNECTION_BAD) {
+    InternalAdbcSetError(error, "[libpq] Could not initialize cancel connection: %s",
+                         PQcancelErrorMessage(cancel_));
+    PQcancelFinish(cancel_);
+    cancel_ = nullptr;
+    return ADBC_STATUS_UNKNOWN;
+  }
+#else
   cancel_ = PQgetCancel(conn_);
+#endif
   if (!cancel_) {
     InternalAdbcSetError(error, "[libpq] Could not initialize PGcancel");
     return ADBC_STATUS_UNKNOWN;
@@ -1155,7 +1203,11 @@ AdbcStatusCode PostgresConnection::Init(struct AdbcDatabase* database,
 
 AdbcStatusCode PostgresConnection::Release(struct AdbcError* error) {
   if (cancel_) {
+#ifdef LIBPQ_HAS_ASYNC_CANCEL
+    PQcancelFinish(cancel_);
+#else
     PQfreeCancel(cancel_);
+#endif
     cancel_ = nullptr;
   }
   if (conn_) {

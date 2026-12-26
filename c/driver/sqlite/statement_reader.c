@@ -23,7 +23,6 @@
 
 #include <assert.h>
 #include <inttypes.h>
-#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <time.h>
@@ -143,7 +142,7 @@ static AdbcStatusCode ArrowDate32ToIsoString(int32_t value, char** buf,
   }
   time_t time = (time_t)(value * SECONDS_PER_DAY);
 #else
-  time_t time = value * SECONDS_PER_DAY;
+  time_t time = (int64_t)value * SECONDS_PER_DAY;
 #endif
 
   struct tm broken_down_time;
@@ -169,9 +168,14 @@ static AdbcStatusCode ArrowDate32ToIsoString(int32_t value, char** buf,
     return ADBC_STATUS_IO;
   }
 
-  if (strftime(tsstr, strlen + 1, "%Y-%m-%d", &broken_down_time) == 0) {
-    InternalAdbcSetError(error, "Call to strftime for date %" PRId32 " with failed",
-                         value);
+  // Whether %Y pads years < 1000 is platform dependent
+  // https://github.com/python/cpython/issues/120713
+  // Specifiers like %04Y are not portable; format manually instead
+  int written = snprintf(tsstr, strlen + 1, "%04" PRId64 "-%02d-%02d",
+                         (int64_t)broken_down_time.tm_year + 1900,
+                         broken_down_time.tm_mon + 1, broken_down_time.tm_mday);
+  if (written != strlen) {
+    InternalAdbcSetError(error, "Could not format date %" PRId32, value);
     free(tsstr);
     return ADBC_STATUS_INVALID_ARGUMENT;
   }
@@ -207,13 +211,13 @@ static AdbcStatusCode ArrowTimestampToIsoString(int64_t value, enum ArrowTimeUni
       break;
   }
 
+  int64_t seconds = value / scale;
   rem = value % scale;
   if (rem < 0) {
-    value -= scale;
+    // Floor the quotient without subtracting from a possibly INT64_MIN value.
+    seconds--;
     rem = scale + rem;
   }
-
-  const int64_t seconds = value / scale;
 
 #if SIZEOF_TIME_T < 8
   if ((seconds > INT32_MAX) || (seconds < INT32_MIN)) {
@@ -253,9 +257,14 @@ static AdbcStatusCode ArrowTimestampToIsoString(int64_t value, enum ArrowTimeUni
     return ADBC_STATUS_IO;
   }
 
-  if (strftime(tsstr, strlen, "%Y-%m-%dT%H:%M:%S", &broken_down_time) == 0) {
-    InternalAdbcSetError(error,
-                         "Call to strftime for timestamp %" PRId64 " with unit %d failed",
+  // %Y does not consistently pad early years across platforms (see above)
+  int written =
+      snprintf(tsstr, strlen + 1, "%04" PRId64 "-%02d-%02dT%02d:%02d:%02d",
+               (int64_t)broken_down_time.tm_year + 1900, broken_down_time.tm_mon + 1,
+               broken_down_time.tm_mday, broken_down_time.tm_hour,
+               broken_down_time.tm_min, broken_down_time.tm_sec);
+  if (written != 19) {
+    InternalAdbcSetError(error, "Could not format timestamp %" PRId64 " with unit %d",
                          value, unit);
     free(tsstr);
     return ADBC_STATUS_INVALID_ARGUMENT;
@@ -545,6 +554,12 @@ void InternalSqliteStatementReaderInternalAdbcSetError(
   reader->error.message[sizeof(reader->error.message) - 1] = '\0';
 }
 
+static int InternalSqliteStatementReaderFormatDouble(char* output, int output_size,
+                                                     double value) {
+  sqlite3_snprintf(output_size, output, "%!.17g", value);
+  return (int)strlen(output);
+}
+
 int InternalSqliteStatementReaderGetOneValue(struct InternalSqliteStatementReader* reader,
                                              int col, struct ArrowArray* out) {
   int sqlite_type = sqlite3_column_type(reader->stmt, col);
@@ -616,10 +631,19 @@ int InternalSqliteStatementReaderGetOneValue(struct InternalSqliteStatementReade
     case NANOARROW_TYPE_STRING: {
       switch (sqlite_type) {
         case SQLITE_INTEGER:
-        case SQLITE_FLOAT:
         case SQLITE_TEXT:
         case SQLITE_BLOB:
           break;
+        case SQLITE_FLOAT: {
+          // Use the same formatter as the inference batch. SQLite versions before 3.53
+          // produce fewer digits through sqlite3_column_text(), making results depend
+          // on whether the row lands in the inference or a later batch.
+          char output[64];
+          const int size = InternalSqliteStatementReaderFormatDouble(
+              output, sizeof(output), sqlite3_column_double(reader->stmt, col));
+          struct ArrowStringView value = {.data = output, .size_bytes = size};
+          return ArrowArrayAppendString(out, value);
+        }
         default: {
           snprintf(reader->error.message, sizeof(reader->error.message),
                    "[SQLite] Type mismatch in column %d: expected STRING but got unknown "
@@ -943,27 +967,15 @@ AdbcStatusCode InternalSqliteStatementReaderAppendDoubleToBinary(
     struct ArrowBuffer* offsets, struct ArrowBuffer* binary, double value,
     int32_t* offset, struct AdbcError* error) {
   static const size_t kReserve = 64;
-  size_t buffer_size = kReserve;
-  CHECK_NA(INTERNAL, ArrowBufferReserve(binary, buffer_size), error);
+  CHECK_NA(INTERNAL, ArrowBufferReserve(binary, kReserve), error);
   char* output = (char*)(binary->data + binary->size_bytes);
-  int written = 0;
-  while (1) {
-    written = snprintf(output, buffer_size, "%e", value);
-    if (written < 0) {
-      InternalAdbcSetError(error, "Encoding error when upcasting double to string");
-      return ADBC_STATUS_INTERNAL;
-    } else if (((size_t)written) >= buffer_size) {
-      // Truncated, resize and try again
-      // Check for overflow - presumably this can never happen...?
-      if (UINT_MAX - buffer_size < buffer_size) {
-        InternalAdbcSetError(error, "Overflow when upcasting double to string");
-        return ADBC_STATUS_INTERNAL;
-      }
-      CHECK_NA(INTERNAL, ArrowBufferReserve(binary, buffer_size), error);
-      buffer_size += buffer_size;
-      continue;
-    }
-    break;
+  // SQLite's alternate-form-2 formatter is locale-independent, keeps enough
+  // significant digits to round-trip binary64.
+  const int written =
+      InternalSqliteStatementReaderFormatDouble(output, (int)kReserve, value);
+  if (written < 0 || (size_t)written >= kReserve) {
+    InternalAdbcSetError(error, "Encoding error when upcasting double to string");
+    return ADBC_STATUS_INTERNAL;
   }
   *offset += written;
   binary->size_bytes += written;
@@ -1231,14 +1243,16 @@ AdbcStatusCode InternalAdbcSqliteExportReader(sqlite3* db, sqlite3_stmt* stmt,
           }
         }
         continue;
-      } else if (rc == SQLITE_ERROR) {
+      } else if (rc == SQLITE_CONSTRAINT) {
+        InternalAdbcSetError(error, "%s", sqlite3_errmsg(db));
+        status = ADBC_STATUS_INTEGRITY;
+        (void)sqlite3_reset(stmt);
+        break;
+      } else if (rc != SQLITE_ROW) {
         InternalAdbcSetError(error, "Failed to step query: %s", sqlite3_errmsg(db));
         status = ADBC_STATUS_IO;
         // Reset here so that we don't get an error again in StatementRelease
         (void)sqlite3_reset(stmt);
-        break;
-      } else if (rc != SQLITE_ROW) {
-        status = ADBC_STATUS_INTERNAL;
         break;
       }
 

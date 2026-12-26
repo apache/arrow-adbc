@@ -47,7 +47,18 @@ import time
 import typing
 import warnings
 import weakref
-from typing import Any, Dict, List, Literal, Mapping, NoReturn, Optional, Tuple, Union
+from typing import (
+    Any,
+    Dict,
+    List,
+    Literal,
+    Mapping,
+    NoReturn,
+    Optional,
+    Self,
+    Tuple,
+    Union,
+)
 
 try:
     import pyarrow
@@ -64,10 +75,16 @@ from . import _dbapi_backend, _lib
 from ._lib import _blocking_call
 
 if typing.TYPE_CHECKING:
+    import sys
+
     import pandas
     import polars
     import pyarrow
-    from typing_extensions import CapsuleType, Self
+
+    if sys.version_info >= (3, 13):
+        from types import CapsuleType
+    else:
+        from typing_extensions import CapsuleType
 
     from ._reader import AdbcRecordBatchReader
 
@@ -97,6 +114,10 @@ _KNOWN_INFO_VALUES = {
     0: "vendor_name",
     1: "vendor_version",
     2: "vendor_arrow_version",
+    3: "vendor_sql",
+    4: "vendor_substrait",
+    5: "vendor_substrait_min_version",
+    6: "vendor_substrait_max_version",
     100: "driver_name",
     101: "driver_version",
     102: "driver_arrow_version",
@@ -478,7 +499,13 @@ class Connection(_Closeable):
         This is an extension and not part of the DBAPI standard.
         """
         conn = _lib.AdbcConnection(self._db._db, **(self._conn_kwargs or {}))
-        return Connection(self._db, conn)
+        return Connection(
+            self._db,
+            conn,
+            self._conn_kwargs,
+            autocommit=self._autocommit,
+            backend=self._backend,
+        )
 
     def adbc_get_info(self) -> Dict[Union[str, int], Any]:
         """
@@ -955,10 +982,7 @@ class Cursor(_Closeable):
         This does not return ``self`` as there is no result set.
         """
         self._clear()
-        if operation != self._last_query:
-            self._last_query = operation
-            self._stmt.set_sql_query(operation)
-            self._stmt.prepare()
+        self._prepare_execute(operation)
 
         bind_by_name = None
         if _is_arrow_data(seq_of_parameters):

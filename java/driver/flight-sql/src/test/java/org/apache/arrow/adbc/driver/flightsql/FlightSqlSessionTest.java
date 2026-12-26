@@ -23,6 +23,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.arrow.adbc.core.AdbcConnection;
@@ -35,24 +36,16 @@ import org.apache.arrow.flight.CallHeaders;
 import org.apache.arrow.flight.CallStatus;
 import org.apache.arrow.flight.CloseSessionRequest;
 import org.apache.arrow.flight.CloseSessionResult;
-import org.apache.arrow.flight.Criteria;
-import org.apache.arrow.flight.FlightDescriptor;
-import org.apache.arrow.flight.FlightInfo;
 import org.apache.arrow.flight.FlightServer;
 import org.apache.arrow.flight.FlightServerMiddleware;
-import org.apache.arrow.flight.FlightStream;
 import org.apache.arrow.flight.GetSessionOptionsRequest;
 import org.apache.arrow.flight.GetSessionOptionsResult;
 import org.apache.arrow.flight.Location;
-import org.apache.arrow.flight.PutResult;
-import org.apache.arrow.flight.Result;
-import org.apache.arrow.flight.SchemaResult;
 import org.apache.arrow.flight.SessionOptionValue;
 import org.apache.arrow.flight.SessionOptionValueFactory;
 import org.apache.arrow.flight.SetSessionOptionsRequest;
 import org.apache.arrow.flight.SetSessionOptionsResult;
-import org.apache.arrow.flight.sql.FlightSqlProducer;
-import org.apache.arrow.flight.sql.impl.FlightSql;
+import org.apache.arrow.flight.sql.NoOpFlightSqlProducer;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.util.AutoCloseables;
@@ -61,6 +54,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /** Tests for Flight SQL session management (get/set/erase options, CloseSession). */
 class FlightSqlSessionTest {
@@ -154,18 +149,35 @@ class FlightSqlSessionTest {
     assertThat(value).isEqualTo(1.25d);
   }
 
-  @Test
-  void testSetGetBoolOption() throws Exception {
-    connection.setOption(
-        new TypedKey<>(
-            FlightSqlConnectionProperties.SESSION_OPTION_BOOL_PREFIX + "flag", Boolean.class),
-        true);
+  @ParameterizedTest
+  @ValueSource(strings = {"true", "false"})
+  void testBooleanOptionRoundTrip(String value) throws Exception {
+    String name = FlightSqlConnectionProperties.SESSION_OPTION_BOOL_PREFIX + "flag";
+    TypedKey<String> text = new TypedKey<>(name, String.class);
+    TypedKey<Boolean> bool = new TypedKey<>(name, Boolean.class);
 
-    Boolean value =
-        connection.getOption(
-            new TypedKey<>(
-                FlightSqlConnectionProperties.SESSION_OPTION_BOOL_PREFIX + "flag", Boolean.class));
-    assertThat(value).isTrue();
+    connection.setOption(text, value);
+    assertThat(connection.getOption(text)).isEqualTo(value);
+    assertThat(connection.getOption(bool)).isEqualTo(Boolean.valueOf(value));
+
+    boolean opposite = !Boolean.parseBoolean(value);
+    connection.setOption(bool, opposite);
+    assertThat(connection.getOption(bool)).isEqualTo(opposite);
+    assertThat(connection.getOption(text)).isEqualTo(Boolean.toString(opposite));
+  }
+
+  @Test
+  void testBooleanStringGetterRequiresFlightBoolean() throws Exception {
+    connection.setOption(
+        new TypedKey<>(FlightSqlConnectionProperties.SESSION_OPTION_PREFIX + "flag", String.class),
+        "true");
+    TypedKey<String> key =
+        new TypedKey<>(
+            FlightSqlConnectionProperties.SESSION_OPTION_BOOL_PREFIX + "flag", String.class);
+
+    AdbcException ex = assertThrows(AdbcException.class, () -> connection.getOption(key));
+    assertThat(ex.getStatus()).isEqualTo(AdbcStatusCode.NOT_FOUND);
+    assertThat(ex.getMessage()).contains("String", "Boolean");
   }
 
   @Test
@@ -293,18 +305,16 @@ class FlightSqlSessionTest {
     assertThat(ex.getCause()).isNotNull();
   }
 
-  @Test
-  void testInvalidBooleanRejected() {
-    AdbcException ex =
-        assertThrows(
-            AdbcException.class,
-            () ->
-                connection.setOption(
-                    new TypedKey<>(
-                        FlightSqlConnectionProperties.SESSION_OPTION_BOOL_PREFIX + "flag",
-                        String.class),
-                    "yes"));
-    assertThat(ex.getStatus()).isEqualTo(AdbcStatusCode.INVALID_ARGUMENT);
+  @ParameterizedTest
+  @ValueSource(strings = {"TRUE", "False", " true", "false ", "1", "0", "yes", ""})
+  void testInvalidBooleanRejectedBeforeRpc(String value) {
+    TypedKey<String> key =
+        new TypedKey<>(
+            FlightSqlConnectionProperties.SESSION_OPTION_BOOL_PREFIX + "flag", String.class);
+
+    AdbcException ex = assertThrows(AdbcException.class, () -> connection.setOption(key, value));
+    assertThat(ex.getStatus()).isEqualTo(AdbcStatusCode.NOT_IMPLEMENTED);
+    assertThat(producer.setCalls.get()).isZero();
   }
 
   @Test
@@ -364,6 +374,35 @@ class FlightSqlSessionTest {
             new TypedKey<>(FlightSqlConnectionProperties.SESSION_OPTIONS, String.class));
     assertThat(blob).contains("\"k1\"");
     assertThat(blob).contains("\"v1\"");
+  }
+
+  @Test
+  void testExplicitSessionCloseKeepsConnectionUsable() throws Exception {
+    TypedKey<String> key =
+        new TypedKey<>(
+            FlightSqlConnectionProperties.SESSION_OPTION_PREFIX + "catalog", String.class);
+    connection.setOption(key, "first");
+    FlightSqlClientWithCallOptions client = ((FlightSqlConnection) connection).getClient();
+    client.closeSession(new CloseSessionRequest());
+    assertThat(producer.closeSessionHeaderValueCount.get()).isEqualTo(1);
+    AdbcException ex = assertThrows(AdbcException.class, () -> connection.getOption(key));
+    assertThat(ex.getStatus()).isEqualTo(AdbcStatusCode.NOT_FOUND);
+
+    connection.setOption(key, "second");
+    assertThat(connection.getOption(key)).isEqualTo("second");
+  }
+
+  @Test
+  void testServerRejectsBooleanValue() {
+    producer.rejectSet.set(true);
+    TypedKey<String> key =
+        new TypedKey<>(
+            FlightSqlConnectionProperties.SESSION_OPTION_BOOL_PREFIX + "flag", String.class);
+
+    AdbcException ex = assertThrows(AdbcException.class, () -> connection.setOption(key, "true"));
+    assertThat(ex.getStatus()).isEqualTo(AdbcStatusCode.INVALID_ARGUMENT);
+    assertThat(ex.getMessage()).contains("flag", "INVALID_VALUE");
+    assertThat(producer.setCalls.get()).isEqualTo(1);
   }
 
   @Test
@@ -441,9 +480,12 @@ class FlightSqlSessionTest {
 
   // ----- Server-side producer -----
 
-  static class SessionProducer implements FlightSqlProducer {
-    private final Map<String, SessionOptionValue> sessionOptions = new HashMap<>();
+  static class SessionProducer extends NoOpFlightSqlProducer {
+    private final Map<String, SessionOptionValue> sessionOptions = new ConcurrentHashMap<>();
+    final AtomicInteger setCalls = new AtomicInteger();
+    final AtomicInteger getCalls = new AtomicInteger();
     final AtomicBoolean closeSessionCalled = new AtomicBoolean(false);
+    final AtomicBoolean rejectSet = new AtomicBoolean(false);
     final AtomicBoolean rejectClose = new AtomicBoolean(false);
     final AtomicBoolean rejectGetSession = new AtomicBoolean(false);
     final AtomicBoolean rejectGetSessionInvalidArgument = new AtomicBoolean(false);
@@ -451,7 +493,10 @@ class FlightSqlSessionTest {
 
     void reset() {
       sessionOptions.clear();
+      setCalls.set(0);
+      getCalls.set(0);
       closeSessionCalled.set(false);
+      rejectSet.set(false);
       rejectClose.set(false);
       rejectGetSession.set(false);
       rejectGetSessionInvalidArgument.set(false);
@@ -463,6 +508,17 @@ class FlightSqlSessionTest {
         SetSessionOptionsRequest request,
         CallContext context,
         StreamListener<SetSessionOptionsResult> listener) {
+      setCalls.incrementAndGet();
+      if (rejectSet.get()) {
+        listener.onNext(
+            new SetSessionOptionsResult(
+                Collections.singletonMap(
+                    "flag",
+                    new SetSessionOptionsResult.Error(
+                        SetSessionOptionsResult.ErrorValue.INVALID_VALUE))));
+        listener.onCompleted();
+        return;
+      }
       for (Map.Entry<String, SessionOptionValue> e : request.getSessionOptions().entrySet()) {
         if (e.getValue().isEmpty()) {
           sessionOptions.remove(e.getKey());
@@ -479,6 +535,7 @@ class FlightSqlSessionTest {
         GetSessionOptionsRequest request,
         CallContext context,
         StreamListener<GetSessionOptionsResult> listener) {
+      getCalls.incrementAndGet();
       if (rejectGetSessionInvalidArgument.get()) {
         listener.onError(CallStatus.INVALID_ARGUMENT.toRuntimeException());
         return;
@@ -502,211 +559,10 @@ class FlightSqlSessionTest {
         listener.onError(CallStatus.UNIMPLEMENTED.toRuntimeException());
         return;
       }
+      sessionOptions.clear();
       closeSessionCalled.set(true);
       listener.onNext(new CloseSessionResult(CloseSessionResult.Status.CLOSED));
       listener.onCompleted();
     }
-
-    // Required abstract method implementations (no-op)
-
-    @Override
-    public void createPreparedStatement(
-        FlightSql.ActionCreatePreparedStatementRequest req,
-        CallContext ctx,
-        StreamListener<Result> listener) {
-      listener.onError(CallStatus.UNIMPLEMENTED.toRuntimeException());
-    }
-
-    @Override
-    public void closePreparedStatement(
-        FlightSql.ActionClosePreparedStatementRequest req,
-        CallContext ctx,
-        StreamListener<Result> listener) {
-      listener.onError(CallStatus.UNIMPLEMENTED.toRuntimeException());
-    }
-
-    @Override
-    public FlightInfo getFlightInfoStatement(
-        FlightSql.CommandStatementQuery cmd, CallContext ctx, FlightDescriptor descriptor) {
-      throw CallStatus.UNIMPLEMENTED.toRuntimeException();
-    }
-
-    @Override
-    public FlightInfo getFlightInfoPreparedStatement(
-        FlightSql.CommandPreparedStatementQuery cmd, CallContext ctx, FlightDescriptor descriptor) {
-      throw CallStatus.UNIMPLEMENTED.toRuntimeException();
-    }
-
-    @Override
-    public SchemaResult getSchemaStatement(
-        FlightSql.CommandStatementQuery cmd, CallContext ctx, FlightDescriptor descriptor) {
-      throw CallStatus.UNIMPLEMENTED.toRuntimeException();
-    }
-
-    @Override
-    public void getStreamStatement(
-        FlightSql.TicketStatementQuery ticket, CallContext ctx, ServerStreamListener listener) {
-      listener.error(CallStatus.UNIMPLEMENTED.toRuntimeException());
-    }
-
-    @Override
-    public void getStreamPreparedStatement(
-        FlightSql.CommandPreparedStatementQuery cmd,
-        CallContext ctx,
-        ServerStreamListener listener) {
-      listener.error(CallStatus.UNIMPLEMENTED.toRuntimeException());
-    }
-
-    @Override
-    public Runnable acceptPutStatement(
-        FlightSql.CommandStatementUpdate cmd,
-        CallContext ctx,
-        FlightStream stream,
-        StreamListener<PutResult> listener) {
-      return null;
-    }
-
-    @Override
-    public Runnable acceptPutPreparedStatementUpdate(
-        FlightSql.CommandPreparedStatementUpdate cmd,
-        CallContext ctx,
-        FlightStream stream,
-        StreamListener<PutResult> listener) {
-      return null;
-    }
-
-    @Override
-    public Runnable acceptPutPreparedStatementQuery(
-        FlightSql.CommandPreparedStatementQuery cmd,
-        CallContext ctx,
-        FlightStream stream,
-        StreamListener<PutResult> listener) {
-      return null;
-    }
-
-    @Override
-    public FlightInfo getFlightInfoSqlInfo(
-        FlightSql.CommandGetSqlInfo cmd, CallContext ctx, FlightDescriptor descriptor) {
-      throw CallStatus.UNIMPLEMENTED.toRuntimeException();
-    }
-
-    @Override
-    public void getStreamSqlInfo(
-        FlightSql.CommandGetSqlInfo cmd, CallContext ctx, ServerStreamListener listener) {
-      listener.error(CallStatus.UNIMPLEMENTED.toRuntimeException());
-    }
-
-    @Override
-    public FlightInfo getFlightInfoTypeInfo(
-        FlightSql.CommandGetXdbcTypeInfo cmd, CallContext ctx, FlightDescriptor descriptor) {
-      throw CallStatus.UNIMPLEMENTED.toRuntimeException();
-    }
-
-    @Override
-    public void getStreamTypeInfo(
-        FlightSql.CommandGetXdbcTypeInfo cmd, CallContext ctx, ServerStreamListener listener) {
-      listener.error(CallStatus.UNIMPLEMENTED.toRuntimeException());
-    }
-
-    @Override
-    public FlightInfo getFlightInfoCatalogs(
-        FlightSql.CommandGetCatalogs cmd, CallContext ctx, FlightDescriptor descriptor) {
-      throw CallStatus.UNIMPLEMENTED.toRuntimeException();
-    }
-
-    @Override
-    public void getStreamCatalogs(CallContext ctx, ServerStreamListener listener) {
-      listener.error(CallStatus.UNIMPLEMENTED.toRuntimeException());
-    }
-
-    @Override
-    public FlightInfo getFlightInfoSchemas(
-        FlightSql.CommandGetDbSchemas cmd, CallContext ctx, FlightDescriptor descriptor) {
-      throw CallStatus.UNIMPLEMENTED.toRuntimeException();
-    }
-
-    @Override
-    public void getStreamSchemas(
-        FlightSql.CommandGetDbSchemas cmd, CallContext ctx, ServerStreamListener listener) {
-      listener.error(CallStatus.UNIMPLEMENTED.toRuntimeException());
-    }
-
-    @Override
-    public FlightInfo getFlightInfoTables(
-        FlightSql.CommandGetTables cmd, CallContext ctx, FlightDescriptor descriptor) {
-      throw CallStatus.UNIMPLEMENTED.toRuntimeException();
-    }
-
-    @Override
-    public void getStreamTables(
-        FlightSql.CommandGetTables cmd, CallContext ctx, ServerStreamListener listener) {
-      listener.error(CallStatus.UNIMPLEMENTED.toRuntimeException());
-    }
-
-    @Override
-    public FlightInfo getFlightInfoTableTypes(
-        FlightSql.CommandGetTableTypes cmd, CallContext ctx, FlightDescriptor descriptor) {
-      throw CallStatus.UNIMPLEMENTED.toRuntimeException();
-    }
-
-    @Override
-    public void getStreamTableTypes(CallContext ctx, ServerStreamListener listener) {
-      listener.error(CallStatus.UNIMPLEMENTED.toRuntimeException());
-    }
-
-    @Override
-    public FlightInfo getFlightInfoPrimaryKeys(
-        FlightSql.CommandGetPrimaryKeys cmd, CallContext ctx, FlightDescriptor descriptor) {
-      throw CallStatus.UNIMPLEMENTED.toRuntimeException();
-    }
-
-    @Override
-    public void getStreamPrimaryKeys(
-        FlightSql.CommandGetPrimaryKeys cmd, CallContext ctx, ServerStreamListener listener) {
-      listener.error(CallStatus.UNIMPLEMENTED.toRuntimeException());
-    }
-
-    @Override
-    public FlightInfo getFlightInfoExportedKeys(
-        FlightSql.CommandGetExportedKeys cmd, CallContext ctx, FlightDescriptor descriptor) {
-      throw CallStatus.UNIMPLEMENTED.toRuntimeException();
-    }
-
-    @Override
-    public FlightInfo getFlightInfoImportedKeys(
-        FlightSql.CommandGetImportedKeys cmd, CallContext ctx, FlightDescriptor descriptor) {
-      throw CallStatus.UNIMPLEMENTED.toRuntimeException();
-    }
-
-    @Override
-    public FlightInfo getFlightInfoCrossReference(
-        FlightSql.CommandGetCrossReference cmd, CallContext ctx, FlightDescriptor descriptor) {
-      throw CallStatus.UNIMPLEMENTED.toRuntimeException();
-    }
-
-    @Override
-    public void getStreamExportedKeys(
-        FlightSql.CommandGetExportedKeys cmd, CallContext ctx, ServerStreamListener listener) {
-      listener.error(CallStatus.UNIMPLEMENTED.toRuntimeException());
-    }
-
-    @Override
-    public void getStreamImportedKeys(
-        FlightSql.CommandGetImportedKeys cmd, CallContext ctx, ServerStreamListener listener) {
-      listener.error(CallStatus.UNIMPLEMENTED.toRuntimeException());
-    }
-
-    @Override
-    public void getStreamCrossReference(
-        FlightSql.CommandGetCrossReference cmd, CallContext ctx, ServerStreamListener listener) {
-      listener.error(CallStatus.UNIMPLEMENTED.toRuntimeException());
-    }
-
-    @Override
-    public void listFlights(
-        CallContext ctx, Criteria criteria, StreamListener<FlightInfo> listener) {}
-
-    @Override
-    public void close() {}
   }
 }

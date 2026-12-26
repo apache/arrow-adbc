@@ -38,6 +38,7 @@
 
 #include "common/options.h"
 #include "common/utils.h"
+#include "driver/framework/xdbc.h"
 #include "validation/adbc_validation.h"
 #include "validation/adbc_validation_util.h"
 
@@ -296,6 +297,32 @@ TEST_F(PostgresDatabaseTest, UseCopyOptionDefault) {
   ASSERT_THAT(AdbcStatementRelease(&statement.value, &error), IsOkStatus(&error));
 }
 
+TEST_F(PostgresDatabaseTest, TypeResolverModeOption) {
+  const char* key = "adbc.postgresql.type_resolver_mode";
+  std::optional<std::string> type_resolver_mode;
+
+  adbc_validation::Handle<struct AdbcDatabase> database;
+  ASSERT_THAT(AdbcDatabaseNew(&database.value, &error), IsOkStatus(&error));
+  ASSERT_THAT(quirks_.SetupDatabase(&database.value, &error), IsOkStatus(&error));
+  ASSERT_THAT(AdbcDatabaseSetOption(&database.value, key, "builtin", &error),
+              IsOkStatus(&error));
+  ASSERT_THAT(AdbcDatabaseInit(&database.value, &error), IsOkStatus(&error));
+  type_resolver_mode = adbc_validation::DatabaseGetOption(&database.value, key, &error);
+  EXPECT_THAT(type_resolver_mode, ::testing::Optional("builtin"s));
+}
+
+TEST_F(PostgresDatabaseTest, TypeResolverModeOptionDefault) {
+  const char* key = "adbc.postgresql.type_resolver_mode";
+  std::optional<std::string> type_resolver_mode;
+
+  adbc_validation::Handle<struct AdbcDatabase> database;
+  ASSERT_THAT(AdbcDatabaseNew(&database.value, &error), IsOkStatus(&error));
+  ASSERT_THAT(quirks_.SetupDatabase(&database.value, &error), IsOkStatus(&error));
+  ASSERT_THAT(AdbcDatabaseInit(&database.value, &error), IsOkStatus(&error));
+  type_resolver_mode = adbc_validation::DatabaseGetOption(&database.value, key, &error);
+  EXPECT_THAT(type_resolver_mode, ::testing::Optional("server"s));
+}
+
 int Canary(const struct AdbcError*) { return 0; }
 
 TEST_F(PostgresDatabaseTest, AdbcDriverBackwardsCompatibility) {
@@ -323,14 +350,85 @@ class PostgresConnectionTest : public ::testing::Test,
   PostgresQuirks quirks_;
 };
 
+TEST_F(PostgresConnectionTest, StartupRole) {
+  // Check that we can pass the libpq option to assume a different role on connect
+  const std::string role = "adbc_test_startup_role";
+  ASSERT_THAT(AdbcConnectionNew(&connection, &error), IsOkStatus(&error));
+  ASSERT_THAT(AdbcConnectionInit(&connection, &database, &error), IsOkStatus(&error));
+
+  auto query = [&](AdbcConnection* conn, const std::string& sql,
+                   adbc_validation::StreamReader* reader) {
+    Handle<AdbcStatement> stmt;
+    ASSERT_THAT(AdbcStatementNew(conn, &stmt.value, &error), IsOkStatus(&error));
+    ASSERT_THAT(AdbcStatementSetSqlQuery(&stmt.value, sql.c_str(), &error),
+                IsOkStatus(&error));
+    ASSERT_THAT(
+        AdbcStatementExecuteQuery(&stmt.value, reader ? &reader->stream.value : nullptr,
+                                  nullptr, &error),
+        IsOkStatus(&error));
+    if (reader) {
+      ASSERT_NO_FATAL_FAILURE(reader->GetSchema());
+      ASSERT_NO_FATAL_FAILURE(reader->Next());
+      ASSERT_NE(reader->array->release, nullptr);
+      ASSERT_EQ(reader->array->length, 1);
+    }
+  };
+
+  std::string login;
+  bool create_role;
+  {
+    adbc_validation::StreamReader reader;
+    ASSERT_NO_FATAL_FAILURE(query(
+        &connection,
+        "SELECT session_user::text, NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '" +
+            role + "')",
+        &reader));
+    auto name = ArrowArrayViewGetStringUnsafe(reader.array_view->children[0], 0);
+    login.assign(name.data, name.size_bytes);
+    create_role = ArrowArrayViewGetIntUnsafe(reader.array_view->children[1], 0) != 0;
+  }
+  ASSERT_NE(login, role);
+  if (create_role) {
+    ASSERT_NO_FATAL_FAILURE(
+        query(&connection, "CREATE ROLE " + role + " NOLOGIN", nullptr));
+  }
+
+  auto check_role = [&]() {
+    std::string uri = std::getenv("ADBC_POSTGRESQL_TEST_URI");
+    uri += uri.find('?') == std::string::npos ? '?' : '&';
+    uri += "options=-c%20role%3D" + role;
+
+    Handle<AdbcDatabase> db;
+    Handle<AdbcConnection> conn;
+    ASSERT_THAT(AdbcDatabaseNew(&db.value, &error), IsOkStatus(&error));
+    ASSERT_THAT(AdbcDatabaseSetOption(&db.value, "uri", uri.c_str(), &error),
+                IsOkStatus(&error));
+    ASSERT_THAT(AdbcDatabaseInit(&db.value, &error), IsOkStatus(&error));
+    ASSERT_THAT(AdbcConnectionNew(&conn.value, &error), IsOkStatus(&error));
+    ASSERT_THAT(AdbcConnectionInit(&conn.value, &db.value, &error), IsOkStatus(&error));
+    adbc_validation::StreamReader reader;
+    ASSERT_NO_FATAL_FAILURE(
+        query(&conn.value, "SELECT current_user::text, session_user::text", &reader));
+    ASSERT_NO_FATAL_FAILURE(adbc_validation::CompareArray<std::string>(
+        reader.array_view->children[0], {role}));
+    ASSERT_NO_FATAL_FAILURE(adbc_validation::CompareArray<std::string>(
+        reader.array_view->children[1], {login}));
+  };
+  check_role();
+  if (create_role) {
+    query(&connection, "DROP ROLE " + role, nullptr);
+  }
+}
+
 TEST_F(PostgresConnectionTest, GetInfoMetadata) {
   ASSERT_THAT(AdbcConnectionNew(&connection, &error), IsOkStatus(&error));
   ASSERT_THAT(AdbcConnectionInit(&connection, &database, &error), IsOkStatus(&error));
 
   adbc_validation::StreamReader reader;
   std::vector<uint32_t> info = {
-      ADBC_INFO_DRIVER_NAME, ADBC_INFO_DRIVER_VERSION, ADBC_INFO_DRIVER_ADBC_VERSION,
-      ADBC_INFO_VENDOR_NAME, ADBC_INFO_VENDOR_VERSION,
+      ADBC_INFO_DRIVER_NAME,      ADBC_INFO_DRIVER_VERSION, ADBC_INFO_DRIVER_ADBC_VERSION,
+      ADBC_INFO_VENDOR_NAME,      ADBC_INFO_VENDOR_VERSION, ADBC_INFO_SQL_SCHEMA_TERM,
+      ADBC_INFO_SQL_CATALOG_TERM,
   };
   ASSERT_THAT(AdbcConnectionGetInfo(&connection, info.data(), info.size(),
                                     &reader.stream.value, &error),
@@ -353,6 +451,16 @@ TEST_F(PostgresConnectionTest, GetInfoMetadata) {
       struct ArrowArrayView* str_child = reader.array_view->children[1]->children[0];
       struct ArrowArrayView* int_child = reader.array_view->children[1]->children[2];
       switch (code) {
+        case ADBC_INFO_SQL_SCHEMA_TERM: {
+          ArrowStringView val = ArrowArrayViewGetStringUnsafe(str_child, offset);
+          EXPECT_EQ("schema", std::string(val.data, val.size_bytes));
+          break;
+        }
+        case ADBC_INFO_SQL_CATALOG_TERM: {
+          ArrowStringView val = ArrowArrayViewGetStringUnsafe(str_child, offset);
+          EXPECT_EQ("database", std::string(val.data, val.size_bytes));
+          break;
+        }
         case ADBC_INFO_DRIVER_NAME: {
           ArrowStringView val = ArrowArrayViewGetStringUnsafe(str_child, offset);
           EXPECT_EQ("ADBC PostgreSQL Driver", std::string(val.data, val.size_bytes));
@@ -370,7 +478,9 @@ TEST_F(PostgresConnectionTest, GetInfoMetadata) {
         }
         case ADBC_INFO_VENDOR_VERSION: {
           ArrowStringView val = ArrowArrayViewGetStringUnsafe(str_child, offset);
-#ifdef __WIN32
+// Fall back to a simpler version regex. This only really impacts WIN32/MSVC but
+// this is slightly more correct/portable.
+#if GTEST_USES_SIMPLE_RE
           const char* pater = "\\d\\d\\d\\d\\d\\d";
 #else
           const char* pater = "[0-9]{6}";
@@ -753,6 +863,48 @@ TEST_F(PostgresConnectionTest, GetObjectsTableTypesFilter) {
   struct AdbcGetObjectsTable* view = InternalAdbcGetObjectsDataGetTableByName(
       *get_objects_data, "postgres", "public", "adbc_table_types_view_test");
   ASSERT_NE(view, nullptr) << "did not find view adbc_table_types_view_test";
+}
+
+TEST_F(PostgresConnectionTest, GetObjectsLegacyAndJdbcTableTypeFilters) {
+  ASSERT_THAT(AdbcConnectionNew(&connection, &error), IsOkStatus(&error));
+  ASSERT_THAT(AdbcConnectionInit(&connection, &database, &error), IsOkStatus(&error));
+  auto check = [&](const char* schema_filter, const char* schema, const char* name,
+                   std::vector<const char*> filters, const char* expected) {
+    SCOPED_TRACE(::testing::Message() << schema << "." << name << " filters "
+                                      << ::testing::PrintToString(filters));
+    filters.push_back(nullptr);
+    adbc_validation::StreamReader reader;
+    ASSERT_THAT(AdbcConnectionGetObjects(&connection, ADBC_OBJECT_DEPTH_TABLES,
+                                         "postgres", schema_filter, name, filters.data(),
+                                         nullptr, &reader.stream.value, &error),
+                IsOkStatus(&error));
+    ASSERT_NO_FATAL_FAILURE(reader.GetSchema());
+    ASSERT_NO_FATAL_FAILURE(reader.Next());
+    auto objects = adbc_validation::GetObjectsReader{&reader.array_view.value};
+    ASSERT_NE(*objects, nullptr);
+    auto* table =
+        InternalAdbcGetObjectsDataGetTableByName(*objects, "postgres", schema, name);
+    if (expected) {
+      ASSERT_NE(table, nullptr);
+      EXPECT_EQ(std::string_view(table->table_type.data, table->table_type.size_bytes),
+                expected);
+    } else {
+      EXPECT_EQ(table, nullptr);
+    }
+  };
+  check("information_schema", "information_schema", "tables", {}, "SYSTEM VIEW");
+  check("information_schema", "information_schema", "tables", {"view"}, "SYSTEM VIEW");
+  check("information_schema", "information_schema", "tables", {"VIEW"}, nullptr);
+  check("pg_catalog", "pg_catalog", "pg_class", {}, "SYSTEM TABLE");
+  check("pg_catalog", "pg_catalog", "pg_class", {"SYSTEM TABLE"}, "SYSTEM TABLE");
+  check("pg_catalog", "pg_catalog", "pg_class", {"SYSTEM VIEW"}, nullptr);
+  check("pg_catalog", "pg_catalog", "pg_views", {"SYSTEM VIEW"}, "SYSTEM VIEW");
+  check("information_schema", "information_schema", "tables", {"SYSTEM VIEW"},
+        "SYSTEM VIEW");
+  check("%", "information_schema", "tables", {"view", "SYSTEM VIEW"}, "SYSTEM VIEW");
+  check("pg_catalog", "pg_catalog", "pg_class", {"table"}, "SYSTEM TABLE");
+  check("pg_catalog", "pg_catalog", "pg_class", {"TABLE"}, nullptr);
+  check("pg_catalog", "pg_catalog", "pg_class", {"unknown"}, nullptr);
 }
 
 TEST_F(PostgresConnectionTest, MetadataSetCurrentDbSchema) {
@@ -1207,6 +1359,53 @@ TEST_F(PostgresStatementTest, TransactionStatus) {
     ASSERT_THAT(AdbcConnectionCommit(&connection, &error), IsOkStatus(&error));
     ASSERT_EQ("idle", ConnectionGetOption(&connection, txn_status, &error));
   }
+}
+
+TEST_F(PostgresStatementTest, SqlIngestTransactionStatus) {
+  using adbc_validation::ConnectionGetOption;
+  const char* txn_status = "adbc.postgresql.transaction_status";
+  ASSERT_THAT(quirks()->DropTable(&connection, "txntest", &error), IsOkStatus(&error));
+
+  ASSERT_THAT(AdbcStatementNew(&connection, &statement, &error), IsOkStatus(&error));
+  ASSERT_THAT(AdbcStatementSetSqlQuery(
+                  &statement, "CREATE TABLE IF NOT EXISTS txntest (ints BIGINT)", &error),
+              IsOkStatus(&error));
+  ASSERT_THAT(AdbcStatementExecuteQuery(&statement, nullptr, nullptr, &error),
+              IsOkStatus(&error));
+
+  ASSERT_THAT(AdbcConnectionSetOption(&connection, ADBC_CONNECTION_OPTION_AUTOCOMMIT,
+                                      ADBC_OPTION_VALUE_DISABLED, &error),
+              IsOkStatus(&error));
+
+  for (int i = 0; i < 2; i++) {
+    adbc_validation::Handle<struct ArrowSchema> schema;
+    adbc_validation::Handle<struct ArrowArray> batch;
+    ASSERT_THAT(
+        adbc_validation::MakeSchema(&schema.value, {{"ints", NANOARROW_TYPE_INT64}}),
+        adbc_validation::IsOkErrno());
+    ASSERT_THAT((adbc_validation::MakeBatch<int64_t>(
+                    &schema.value, &batch.value, static_cast<struct ArrowError*>(nullptr),
+                    {1, 2})),
+                adbc_validation::IsOkErrno());
+
+    ASSERT_THAT(AdbcStatementSetOption(&statement, ADBC_INGEST_OPTION_TARGET_TABLE,
+                                       "txntest", &error),
+                IsOkStatus(&error));
+    ASSERT_THAT(AdbcStatementSetOption(&statement, ADBC_INGEST_OPTION_MODE,
+                                       ADBC_INGEST_OPTION_MODE_APPEND, &error),
+                IsOkStatus(&error));
+    ASSERT_THAT(AdbcStatementBind(&statement, &batch.value, &schema.value, &error),
+                IsOkStatus(&error));
+    ASSERT_THAT(AdbcStatementExecuteQuery(&statement, nullptr, nullptr, &error),
+                IsOkStatus(&error));
+
+    // The COPY must be fully consumed: an "active" status would make the next
+    // statement send BEGIN inside the open transaction
+    ASSERT_EQ("intrans", ConnectionGetOption(&connection, txn_status, &error));
+  }
+
+  ASSERT_THAT(AdbcConnectionCommit(&connection, &error), IsOkStatus(&error));
+  ASSERT_EQ("idle", ConnectionGetOption(&connection, txn_status, &error));
 }
 
 TEST_F(PostgresStatementTest, RollbackDoesNotChainTransaction) {
@@ -2016,6 +2215,61 @@ TEST_F(PostgresStatementTest, ExecuteSchemaParameterizedQuery) {
   ASSERT_THAT(AdbcStatementRelease(&statement, &error), IsOkStatus(&error));
 }
 
+TEST_F(PostgresStatementTest, NumericTypeModifier) {
+  ASSERT_THAT(AdbcStatementNew(&connection, &statement, &error), IsOkStatus(&error));
+  for (const char* use_copy : {"true", "false"}) {
+    SCOPED_TRACE(use_copy);
+    ASSERT_THAT(
+        AdbcStatementSetOption(&statement, "adbc.postgresql.use_copy", use_copy, &error),
+        IsOkStatus(&error));
+    for (const char* predicate : {"true", "false"}) {
+      SCOPED_TRACE(predicate);
+      const std::string query =
+          "SELECT 1.25::numeric(29,9), 1.25::numeric, NULL::numeric(29,9), "
+          "1.25::numeric(29,9) + 1.25::numeric(29,9), 1::integer WHERE "s +
+          predicate;
+      ASSERT_THAT(AdbcStatementSetSqlQuery(&statement, query.c_str(), &error),
+                  IsOkStatus(&error));
+      nanoarrow::UniqueSchema described;
+      ASSERT_THAT(AdbcStatementExecuteSchema(&statement, described.get(), &error),
+                  IsOkStatus(&error));
+      adbc_validation::StreamReader reader;
+      ASSERT_THAT(AdbcStatementExecuteQuery(&statement, &reader.stream.value,
+                                            &reader.rows_affected, &error),
+                  IsOkStatus(&error));
+      ASSERT_NO_FATAL_FAILURE(reader.GetSchema());
+      for (const ArrowSchema* schema : {described.get(), &reader.schema.value}) {
+        ASSERT_EQ(schema->n_children, 5);
+        for (int i = 0; i < 5; i++) {
+          ArrowStringView value = {nullptr, 0};
+          ASSERT_EQ(ArrowMetadataGetValue(schema->children[i]->metadata,
+                                          ArrowCharView("POSTGRESQL:typmod"), &value),
+                    NANOARROW_OK);
+          if (i == 4) {
+            EXPECT_EQ(value.data, nullptr);
+          } else {
+            EXPECT_STREQ(schema->children[i]->format, "u");
+            EXPECT_EQ(std::string(value.data, value.size_bytes),
+                      (i == 0 || i == 2) ? "1900557" : "-1");
+          }
+        }
+      }
+      ASSERT_NO_FATAL_FAILURE(reader.Next());
+      if (std::string(predicate) == "true") {
+        ASSERT_NE(reader.array->release, nullptr);
+        ASSERT_NO_FATAL_FAILURE(adbc_validation::CompareArray<std::string>(
+            reader.array_view->children[0], {"1.250000000"}));
+        ASSERT_NO_FATAL_FAILURE(adbc_validation::CompareArray<std::string>(
+            reader.array_view->children[1], {"1.25"}));
+        ASSERT_NO_FATAL_FAILURE(adbc_validation::CompareArray<std::string>(
+            reader.array_view->children[2], {std::nullopt}));
+        ASSERT_NO_FATAL_FAILURE(reader.Next());
+      }
+      ASSERT_EQ(reader.array->release, nullptr);
+    }
+  }
+}
+
 TEST_F(PostgresStatementTest, ExecuteParameterizedQueryWithResult) {
   nanoarrow::UniqueSchema schema_bind;
   ArrowSchemaInit(schema_bind.get());
@@ -2345,6 +2599,28 @@ TEST_F(PostgresStatementTest, BindUpsertWithSlicedListParameter) {
   ASSERT_THAT(AdbcStatementRelease(&statement, &error), IsOkStatus(&error));
 }
 
+// Regression test for https://github.com/apache/arrow-adbc/issues/4999.
+TEST_F(PostgresStatementTest, SqlQueryTrailingWhitespace) {
+  ASSERT_THAT(AdbcStatementNew(&connection, &statement, &error), IsOkStatus(&error));
+  ASSERT_THAT(AdbcStatementSetSqlQuery(&statement, "SELECT 1; \t\r\n", &error),
+              IsOkStatus(&error));
+
+  adbc_validation::StreamReader reader;
+  ASSERT_THAT(
+      AdbcStatementExecuteQuery(&statement, &reader.stream.value, nullptr, &error),
+      IsOkStatus(&error));
+  ASSERT_NO_FATAL_FAILURE(reader.GetSchema());
+  ASSERT_EQ(reader.schema->n_children, 1);
+  ASSERT_EQ(reader.fields[0].type, NANOARROW_TYPE_INT32);
+  ASSERT_NO_FATAL_FAILURE(reader.Next());
+  ASSERT_NE(reader.array->release, nullptr);
+  ASSERT_EQ(reader.array->length, 1);
+  ASSERT_NO_FATAL_FAILURE(
+      adbc_validation::CompareArray<int32_t>(reader.array_view->children[0], {1}));
+  ASSERT_NO_FATAL_FAILURE(reader.Next());
+  ASSERT_EQ(reader.array->release, nullptr);
+}
+
 TEST_F(PostgresStatementTest, SqlExecuteCopyZeroRowOutputError) {
   ASSERT_THAT(quirks()->DropTable(&connection, "adbc_test", &error), IsOkStatus(&error));
   ASSERT_THAT(AdbcStatementNew(&connection, &statement, &error), IsOkStatus(&error));
@@ -2475,37 +2751,73 @@ TEST_F(PostgresStatementTest, AdbcErrorBackwardsCompatibility) {
 TEST_F(PostgresStatementTest, Cancel) {
   ASSERT_THAT(AdbcStatementNew(&connection, &statement, &error), IsOkStatus(&error));
 
-  const char* query = R"(DROP TABLE IF EXISTS test_cancel;
-            CREATE TABLE test_cancel (ints INT);
-            INSERT INTO test_cancel (ints)
-            SELECT g :: INT FROM GENERATE_SERIES(1, 65536) temp(g);)";
-  ASSERT_THAT(AdbcStatementSetSqlQuery(&statement, query, &error), IsOkStatus(&error));
-  ASSERT_THAT(AdbcStatementExecuteQuery(&statement, nullptr, nullptr, &error),
+  adbc_validation::Handle<AdbcConnection> blocker;
+  adbc_validation::Handle<AdbcStatement> lock_statement;
+  ASSERT_THAT(AdbcConnectionNew(&blocker.value, &error), IsOkStatus(&error));
+  ASSERT_THAT(AdbcConnectionInit(&blocker.value, &database, &error), IsOkStatus(&error));
+  ASSERT_THAT(AdbcStatementNew(&blocker.value, &lock_statement.value, &error),
               IsOkStatus(&error));
-
-  ASSERT_THAT(AdbcStatementSetSqlQuery(&statement, "SELECT * FROM test_cancel", &error),
-              IsOkStatus(&error));
-  adbc_validation::StreamReader reader;
-  ASSERT_THAT(AdbcStatementExecuteQuery(&statement, &reader.stream.value,
-                                        &reader.rows_affected, &error),
-              IsOkStatus(&error));
-
-  ASSERT_THAT(AdbcStatementCancel(&statement, &error), IsOkStatus(&error));
-
-  int retcode = 0;
-  while (true) {
-    retcode = reader.MaybeNext();
-    if (retcode != 0 || !reader.array->release) break;
+  ASSERT_THAT(
+      AdbcStatementSetSqlQuery(
+          &lock_statement.value,
+          "SELECT pg_backend_pid() FROM pg_advisory_lock(pg_backend_pid())", &error),
+      IsOkStatus(&error));
+  int64_t lock_key;
+  {
+    adbc_validation::StreamReader reader;
+    ASSERT_THAT(AdbcStatementExecuteQuery(&lock_statement.value, &reader.stream.value,
+                                          &reader.rows_affected, &error),
+                IsOkStatus(&error));
+    ASSERT_NO_FATAL_FAILURE(reader.GetSchema());
+    ASSERT_NO_FATAL_FAILURE(reader.Next());
+    ASSERT_NE(reader.array->release, nullptr);
+    ASSERT_EQ(reader.array->length, 1);
+    lock_key = ArrowArrayViewGetIntUnsafe(reader.array_view->children[0], 0);
   }
 
-  ASSERT_EQ(ECANCELED, retcode);
-  AdbcStatusCode status = ADBC_STATUS_OK;
-  const struct AdbcError* detail =
-      AdbcErrorFromArrayStream(&reader.stream.value, &status);
-  ASSERT_NE(nullptr, detail);
-  ASSERT_EQ(ADBC_STATUS_CANCELLED, status);
-  ASSERT_EQ("57014", std::string_view(detail->sqlstate, 5));
-  ASSERT_NE(0, AdbcErrorGetDetailCount(detail));
+  ASSERT_THAT(AdbcStatementSetSqlQuery(&statement, "SET lock_timeout = '30s'", &error),
+              IsOkStatus(&error));
+  ASSERT_THAT(AdbcStatementExecuteQuery(&statement, nullptr, nullptr, &error),
+              IsOkStatus(&error));
+  ASSERT_THAT(AdbcStatementSetOption(&statement, "adbc.postgresql.batch_size_hint_bytes",
+                                     "1", &error),
+              IsOkStatus(&error));
+
+  // Emit enough rows to start COPY, then block so neither query can finish before cancel.
+  const std::string query =
+      "SELECT CASE WHEN i = 65536 THEN (SELECT 0 FROM pg_advisory_xact_lock(" +
+      std::to_string(lock_key) + ")) ELSE i END FROM generate_series(1, 65536) AS g(i)";
+  for (bool cancel_statement : {true, false}) {
+    ASSERT_THAT(AdbcStatementSetSqlQuery(&statement, query.c_str(), &error),
+                IsOkStatus(&error));
+    adbc_validation::StreamReader reader;
+    ASSERT_THAT(AdbcStatementExecuteQuery(&statement, &reader.stream.value,
+                                          &reader.rows_affected, &error),
+                IsOkStatus(&error));
+
+    ASSERT_NO_FATAL_FAILURE(reader.GetSchema());
+    ASSERT_NO_FATAL_FAILURE(reader.Next());
+    ASSERT_NE(reader.array->release, nullptr);
+
+    auto cancel_status = cancel_statement ? AdbcStatementCancel(&statement, &error)
+                                          : AdbcConnectionCancel(&connection, &error);
+    ASSERT_THAT(cancel_status, IsOkStatus(&error));
+
+    int retcode = 0;
+    while (true) {
+      retcode = reader.MaybeNext();
+      if (retcode != 0 || !reader.array->release) break;
+    }
+
+    ASSERT_EQ(ECANCELED, retcode);
+    AdbcStatusCode status = ADBC_STATUS_OK;
+    const struct AdbcError* detail =
+        AdbcErrorFromArrayStream(&reader.stream.value, &status);
+    ASSERT_NE(nullptr, detail);
+    ASSERT_EQ(ADBC_STATUS_CANCELLED, status);
+    ASSERT_EQ("57014", std::string_view(detail->sqlstate, 5));
+    ASSERT_NE(0, AdbcErrorGetDetailCount(detail));
+  }
 }
 
 TEST_F(PostgresStatementTest, MultipleStatementsSingleQuery) {
@@ -2531,6 +2843,27 @@ TEST_F(PostgresStatementTest, MultipleStatementsSingleQuery) {
   reader.GetSchema();
   ASSERT_THAT(reader.MaybeNext(), adbc_validation::IsOkErrno());
   ASSERT_EQ(reader.array->length, 3);
+}
+
+TEST_F(PostgresStatementTest, CharPadding) {
+  ASSERT_THAT(AdbcStatementNew(&connection, &statement, &error), IsOkStatus(&error));
+  for (const char* use_copy : {ADBC_OPTION_VALUE_ENABLED, ADBC_OPTION_VALUE_DISABLED}) {
+    ASSERT_THAT(
+        AdbcStatementSetOption(&statement, "adbc.postgresql.use_copy", use_copy, &error),
+        IsOkStatus(&error));
+    ASSERT_THAT(AdbcStatementSetSqlQuery(&statement, "SELECT 'x'::char(4), 42", &error),
+                IsOkStatus(&error));
+    adbc_validation::StreamReader reader;
+    ASSERT_THAT(AdbcStatementExecuteQuery(&statement, &reader.stream.value,
+                                          &reader.rows_affected, &error),
+                IsOkStatus(&error));
+    ASSERT_NO_FATAL_FAILURE(reader.GetSchema());
+    ASSERT_NO_FATAL_FAILURE(reader.Next());
+    ASSERT_NO_FATAL_FAILURE(adbc_validation::CompareArray<std::string>(
+        reader.array_view->children[0], {"x"}));
+    ASSERT_NO_FATAL_FAILURE(
+        adbc_validation::CompareArray<int32_t>(reader.array_view->children[1], {42}));
+  }
 }
 
 TEST_F(PostgresStatementTest, SetUseCopyFalse) {
@@ -2878,10 +3211,12 @@ static std::initializer_list<TypeTestCase> kBoolTypeCases = {
 static std::initializer_list<TypeTestCase> kBinaryTypeCases = {
     {"BYTEA", "BYTEA", R"('\000\001\002\003\004\005\006\007'::bytea)"s,
      NANOARROW_TYPE_BINARY, std::string("\x00\x01\x02\x03\x04\x05\x06\x07", 8)},
-    {"TEXT", "TEXT", "'foobar'", NANOARROW_TYPE_STRING, "foobar"s},
-    {"CHAR6_1", "CHAR(6)", "'foo'", NANOARROW_TYPE_STRING, "foo   "s},
+    {"TEXT", "TEXT", "'foobar '", NANOARROW_TYPE_STRING, "foobar "s},
+    {"CHAR6_1", "CHAR(6)", "'foo'", NANOARROW_TYPE_STRING, "foo"s},
+    {"CHAR6_BLANK", "CHAR(6)", "' '", NANOARROW_TYPE_STRING, ""s},
+    {"CHAR6_WHITESPACE", "CHAR(6)", "' é\t'", NANOARROW_TYPE_STRING, " é\t"s},
     {"CHAR6_2", "CHAR(6)", "'foobar'", NANOARROW_TYPE_STRING, "foobar"s},
-    {"VARCHAR", "VARCHAR", "'foobar'", NANOARROW_TYPE_STRING, "foobar"s},
+    {"VARCHAR", "VARCHAR", "'foobar '", NANOARROW_TYPE_STRING, "foobar "s},
 };
 static std::initializer_list<TypeTestCase> kFloatTypeCases = {
     {"REAL", "REAL", "-1E0", NANOARROW_TYPE_FLOAT, -1.0},
@@ -2921,49 +3256,49 @@ static std::initializer_list<TypeTestCase> kIntervalTypeCases = {
         "INTERVAL",
         "'P-1Y2M42DT1H1M1S'",
         NANOARROW_TYPE_INTERVAL_MONTH_DAY_NANO,
-        MonthDayNano(-10, 42, (1L * 60 * 60 + 60L + 1L) * 1'000'000'000),
+        MonthDayNano(-10, 42, (1LL * 60 * 60 + 60LL + 1LL) * 1'000'000'000),
     },
     {
         "INTERVAL2",
         "INTERVAL",
         "'P0Y0M0DT0H0M0.1S'",
         NANOARROW_TYPE_INTERVAL_MONTH_DAY_NANO,
-        MonthDayNano(0, 0, 100L * 1'000'000),
+        MonthDayNano(0, 0, 100LL * 1'000'000),
     },
     {
         "INTERVAL3",
         "INTERVAL",
         "'P0Y0M0DT0H0M0.01S'",
         NANOARROW_TYPE_INTERVAL_MONTH_DAY_NANO,
-        MonthDayNano(0, 0, 10L * 1'000'000),
+        MonthDayNano(0, 0, 10LL * 1'000'000),
     },
     {
         "INTERVAL4",
         "INTERVAL",
         "'P0Y0M0DT0H0M0.001S'",
         NANOARROW_TYPE_INTERVAL_MONTH_DAY_NANO,
-        MonthDayNano(0, 0, 1L * 1'000'000),
+        MonthDayNano(0, 0, 1LL * 1'000'000),
     },
     {
         "INTERVAL5",
         "INTERVAL",
         "'P0Y0M0DT0H0M0.0001S'",
         NANOARROW_TYPE_INTERVAL_MONTH_DAY_NANO,
-        MonthDayNano(0, 0, 100'000L),
+        MonthDayNano(0, 0, 100'000LL),
     },
     {
         "INTERVAL6",
         "INTERVAL",
         "'P0Y0M0DT0H0M0.00001S'",
         NANOARROW_TYPE_INTERVAL_MONTH_DAY_NANO,
-        MonthDayNano(0, 0, 10'000L),
+        MonthDayNano(0, 0, 10'000LL),
     },
     {
         "INTERVAL7",
         "INTERVAL",
         "'P0Y0M0DT0H0M0.000001S'",
         NANOARROW_TYPE_INTERVAL_MONTH_DAY_NANO,
-        MonthDayNano(0, 0, 1'000L),
+        MonthDayNano(0, 0, 1'000LL),
     },
     {
         "INTERVAL_YEAR",
@@ -2991,21 +3326,21 @@ static std::initializer_list<TypeTestCase> kIntervalTypeCases = {
         "INTERVAL HOUR",
         "'12H'",
         NANOARROW_TYPE_INTERVAL_MONTH_DAY_NANO,
-        MonthDayNano(0, 0, 12L * 60 * 60 * 1'000'000'000),
+        MonthDayNano(0, 0, 12LL * 60 * 60 * 1'000'000'000),
     },
     {
         "INTERVAL_MINUTE",
         "INTERVAL MINUTE",
         "'P0Y0M0DT0H-5M0S'",
         NANOARROW_TYPE_INTERVAL_MONTH_DAY_NANO,
-        MonthDayNano(0, 0, -5L * 60 * 1'000'000'000),
+        MonthDayNano(0, 0, -5LL * 60 * 1'000'000'000),
     },
     {
         "INTERVAL_SECOND",
         "INTERVAL SECOND",
         "'P0Y0M0DT0H0M42S'",
         NANOARROW_TYPE_INTERVAL_MONTH_DAY_NANO,
-        MonthDayNano(0, 0, 42L * 1'000'000'000),
+        MonthDayNano(0, 0, 42LL * 1'000'000'000),
     },
     {
         "INTERVAL_YEAR_TO_MONTH",
@@ -3019,42 +3354,42 @@ static std::initializer_list<TypeTestCase> kIntervalTypeCases = {
         "INTERVAL DAY TO HOUR",
         "'P0Y0M1DT-2H0M0S'",
         NANOARROW_TYPE_INTERVAL_MONTH_DAY_NANO,
-        MonthDayNano(0, 1, -2L * 60 * 60 * 1'000'000'000),
+        MonthDayNano(0, 1, -2LL * 60 * 60 * 1'000'000'000),
     },
     {
         "INTERVAL_DAY_TO_MINUTE",
         "INTERVAL DAY TO MINUTE",
         "'P0Y0M1DT-2H1M0S'",
         NANOARROW_TYPE_INTERVAL_MONTH_DAY_NANO,
-        MonthDayNano(0, 1, (-2L * 60 + 1L) * 60 * 1'000'000'000),
+        MonthDayNano(0, 1, (-2LL * 60 + 1LL) * 60 * 1'000'000'000),
     },
     {
         "INTERVAL_DAY_TO_SECOND",
         "INTERVAL DAY TO SECOND",
         "'P0Y0M1DT-2H1M-1S'",
         NANOARROW_TYPE_INTERVAL_MONTH_DAY_NANO,
-        MonthDayNano(0, 1, ((-2L * 60 + 1L) * 60 - 1L) * 1'000'000'000),
+        MonthDayNano(0, 1, ((-2LL * 60 + 1LL) * 60 - 1LL) * 1'000'000'000),
     },
     {
         "INTERVAL_HOUR_TO_MINUTE",
         "INTERVAL HOUR TO MINUTE",
         "'P0Y0M0DT-2H1M0S'",
         NANOARROW_TYPE_INTERVAL_MONTH_DAY_NANO,
-        MonthDayNano(0, 0, (-2L * 60 + 1L) * 60 * 1'000'000'000),
+        MonthDayNano(0, 0, (-2LL * 60 + 1LL) * 60 * 1'000'000'000),
     },
     {
         "INTERVAL_HOUR_TO_SECOND",
         "INTERVAL HOUR TO SECOND",
         "'P0Y0M0DT-2H1M-1S'",
         NANOARROW_TYPE_INTERVAL_MONTH_DAY_NANO,
-        MonthDayNano(0, 0, ((-2L * 60 + 1L) * 60 - 1L) * 1'000'000'000),
+        MonthDayNano(0, 0, ((-2LL * 60 + 1LL) * 60 - 1LL) * 1'000'000'000),
     },
     {
         "INTERVAL_MINUTE_TO_SECOND",
         "INTERVAL MINUTE TO SECOND",
         "'P0Y0M0DT0H1M-1S'",
         NANOARROW_TYPE_INTERVAL_MONTH_DAY_NANO,
-        MonthDayNano(0, 0, 59L * 1'000'000'000),
+        MonthDayNano(0, 0, 59LL * 1'000'000'000),
     },
 };
 static std::initializer_list<TypeTestCase> kTimeTypeCases = {
@@ -3596,7 +3931,17 @@ static std::initializer_list<DecimalTestCase> kDecimal256LargeNoScaleCases = {
      {
          "-1234567890123456789012345678901234567890123456789012345678901234567890123456",
          "1234567890123456789012345678901234567890123456789012345678901234567890123456",
-     }}};
+     }},
+    {NANOARROW_TYPE_DECIMAL256,
+     76,
+     0,
+     {
+         // -18446744073709551617, -18446744073709551616, -18446744073709551615
+         {UINT64_MAX, UINT64_MAX - 1, UINT64_MAX, UINT64_MAX},
+         {0, UINT64_MAX, UINT64_MAX, UINT64_MAX},
+         {1, UINT64_MAX, UINT64_MAX, UINT64_MAX},
+     },
+     {"-18446744073709551617", "-18446744073709551616", "-18446744073709551615"}}};
 
 INSTANTIATE_TEST_SUITE_P(Decimal128Tests, PostgresDecimalTest,
                          testing::ValuesIn(kDecimal128Cases));
@@ -3614,3 +3959,29 @@ INSTANTIATE_TEST_SUITE_P(Decimal128FixtureRoundTrip, PostgresDecimalFixtureRound
                          testing::Bool(), [](const testing::TestParamInfo<bool>& info) {
                            return info.param ? "SlowPath" : "FastPath";
                          });
+
+TEST(PostgresUriErrors, InvalidInputDoesNotLeak) {
+  for (const auto& [uri, diagnostic] : std::vector<std::pair<const char*, const char*>>{
+           {"postgresql://user:sentinel%ZZ@localhost/db",
+            "invalid percent-encoded token"},
+           {"host=localhost sentinel_secret",
+            "missing key/value separator in connection string"},
+           {"postgresql://user:sentinel%00@localhost/db",
+            "forbidden value %00 in percent-encoded value"},
+           {"postgresql://localhost/db?sentinel=value", "invalid URI query parameter"},
+           {"sentinel=value", "invalid connection option"},
+           {"postgresql://localhost/db?sentinel",
+            "missing key/value separator in URI query parameter"},
+           {"password='sentinel",
+            "unterminated quoted string in connection info string"}}) {
+    struct AdbcError error = {};
+    adbc_validation::Handle<struct AdbcDatabase> database;
+    ASSERT_EQ(ADBC_STATUS_OK, AdbcDatabaseNew(&database.value, &error));
+    ASSERT_EQ(ADBC_STATUS_OK, AdbcDatabaseSetOption(&database.value, "uri", uri, &error));
+    ASSERT_EQ(ADBC_STATUS_INVALID_ARGUMENT, AdbcDatabaseInit(&database.value, &error));
+    ASSERT_NE(nullptr, error.message);
+    EXPECT_THAT(error.message, ::testing::Not(::testing::HasSubstr("sentinel")));
+    EXPECT_THAT(error.message, ::testing::HasSubstr(diagnostic));
+    if (error.release) error.release(&error);
+  }
+}

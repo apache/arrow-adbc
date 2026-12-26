@@ -158,7 +158,7 @@ class PostgresIntegrationTest {
       assertThat(tables).size().isEqualTo(1);
       var table = (Map<String, ?>) tables.get(0);
       assertThat(table).extractingByKey("table_name").isEqualTo("foobar");
-      assertThat(table).extractingByKey("table_type").isEqualTo("table");
+      assertThat(table).extractingByKey("table_type").isEqualTo("TABLE");
       var columns = (List<Map<String, ?>>) table.get("table_columns");
       assertThat(columns).singleElement().extracting("column_name").isEqualTo("a");
     }
@@ -185,12 +185,16 @@ class PostgresIntegrationTest {
       List<String> tableTypes = ArrowToJava.toStrings(reader, "table_type");
       assertThat(tableTypes)
           .containsExactlyInAnyOrder(
-              "partitioned_table",
-              "foreign_table",
-              "toast_table",
-              "materialized_view",
-              "view",
-              "table");
+              "FOREIGN TABLE",
+              "MATERIALIZED VIEW",
+              "PARTITIONED TABLE",
+              "SYSTEM TABLE",
+              "SYSTEM TOAST TABLE",
+              "SYSTEM VIEW",
+              "TABLE",
+              "TEMPORARY TABLE",
+              "TEMPORARY VIEW",
+              "VIEW");
     }
   }
 

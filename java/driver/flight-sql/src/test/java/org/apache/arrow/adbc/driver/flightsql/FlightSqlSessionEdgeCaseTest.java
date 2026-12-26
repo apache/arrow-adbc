@@ -123,13 +123,27 @@ class FlightSqlSessionEdgeCaseTest {
   }
 
   @Test
-  void testUnsupportedGetterTypeDoesNotFetchSessionOptions() {
-    producer.rejectGetSession.set(true);
+  void testEmptyBooleanNameIsRejectedBeforeParsing() {
+    TypedKey<String> key =
+        new TypedKey<>(FlightSqlConnectionProperties.SESSION_OPTION_BOOL_PREFIX, String.class);
+
+    AdbcException ex = assertThrows(AdbcException.class, () -> connection.setOption(key, "bad"));
+    assertThat(ex.getStatus()).isEqualTo(AdbcStatusCode.INVALID_ARGUMENT);
+    assertThat(producer.setCalls.get()).isZero();
+  }
+
+  @Test
+  void testUnsupportedBooleanTypeDoesNotCallServer() {
     TypedKey<Integer> key =
         new TypedKey<>(
             FlightSqlConnectionProperties.SESSION_OPTION_BOOL_PREFIX + "flag", Integer.class);
 
     AdbcException ex = assertThrows(AdbcException.class, () -> connection.getOption(key));
     assertThat(ex.getStatus()).isEqualTo(AdbcStatusCode.NOT_IMPLEMENTED);
+    assertThat(producer.getCalls.get()).isZero();
+
+    AdbcException setError = assertThrows(AdbcException.class, () -> connection.setOption(key, 1));
+    assertThat(setError.getStatus()).isEqualTo(AdbcStatusCode.NOT_IMPLEMENTED);
+    assertThat(producer.setCalls.get()).isZero();
   }
 }

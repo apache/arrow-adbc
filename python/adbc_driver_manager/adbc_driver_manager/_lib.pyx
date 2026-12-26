@@ -69,11 +69,16 @@ class AdbcStatusCode(enum.IntEnum):
 
 class AdbcInfoCode(enum.IntEnum):
     VENDOR_NAME = ADBC_INFO_VENDOR_NAME
+    VENDOR_SQL = ADBC_INFO_VENDOR_SQL
+    VENDOR_SUBSTRAIT = ADBC_INFO_VENDOR_SUBSTRAIT
+    VENDOR_SUBSTRAIT_MIN_VERSION = ADBC_INFO_VENDOR_SUBSTRAIT_MIN_VERSION
+    VENDOR_SUBSTRAIT_MAX_VERSION = ADBC_INFO_VENDOR_SUBSTRAIT_MAX_VERSION
     VENDOR_VERSION = ADBC_INFO_VENDOR_VERSION
     VENDOR_ARROW_VERSION = ADBC_INFO_VENDOR_ARROW_VERSION
     DRIVER_NAME = ADBC_INFO_DRIVER_NAME
     DRIVER_VERSION = ADBC_INFO_DRIVER_VERSION
     DRIVER_ARROW_VERSION = ADBC_INFO_DRIVER_ARROW_VERSION
+    DRIVER_ADBC_VERSION = ADBC_INFO_DRIVER_ADBC_VERSION
 
 
 class Warning(UserWarning):
@@ -894,7 +899,7 @@ cdef class AdbcConnection(_AdbcHandle):
                         &self.connection, c_key, c_value, &c_error)
                     if status != ADBC_STATUS_OK:
                         AdbcConnectionRelease(&self.connection, NULL)
-            if isinstance(value, int):
+            elif isinstance(value, int):
                 c_value_int = value
                 with nogil:
                     status = AdbcConnectionSetOptionInt(
@@ -1551,10 +1556,10 @@ cdef class AdbcStatement(_AdbcHandle):
         """Release the handle to the statement."""
         cdef CAdbcError c_error = empty_error()
         cdef CAdbcStatusCode status
-        self.connection._close_child()
         with self._lock:
             if self.statement.private_data == NULL:
                 return
+            self.connection._close_child()
 
             with nogil:
                 status = AdbcStatementRelease(&self.statement, &c_error)

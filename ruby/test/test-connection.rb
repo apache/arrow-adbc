@@ -98,6 +98,95 @@ class ConnectionTest < Test::Unit::TestCase
                      n_rows_affected,
                    ])
     end
+
+    def test_mode_replace
+      numbers = Arrow::Int64Array.new([10, 20, 30])
+      names = Arrow::StringArray.new(["a", "b"])
+      old_table = Arrow::Table.new(number: numbers)
+      new_table = Arrow::Table.new(name: names)
+      @connection.ingest("data", old_table)
+      old_result, = @connection.query("SELECT * FROM data")
+      @connection.ingest("data", new_table, mode: :replace)
+      new_result, = @connection.query("SELECT * FROM data")
+      assert_equal([
+                     old_table,
+                     new_table,
+                   ],
+                   [
+                     old_result,
+                     new_result,
+                   ])
+    end
+
+    def test_mode_create_append
+      numbers1 = Arrow::Int64Array.new([10, 20, 30])
+      numbers2 = Arrow::Int64Array.new([40, 50])
+      table1 = Arrow::Table.new(number: numbers1)
+      table2 = Arrow::Table.new(number: numbers2)
+      @connection.ingest("data", table1, mode: :create_append)
+      created_result, = @connection.query("SELECT * FROM data")
+      @connection.ingest("data", table2, mode: :create_append)
+      appended_result, = @connection.query("SELECT * FROM data")
+      assert_equal([
+                     table1,
+                     table1.concatenate([table2]),
+                   ],
+                   [
+                     created_result,
+                     appended_result,
+                   ])
+    end
+
+    def test_temporary
+      numbers = Arrow::Int64Array.new([10, 20, 30])
+      input_table = Arrow::Table.new(number: numbers)
+      temporary_tables_sql = "SELECT name FROM sqlite_temp_master"
+      main_tables_sql = "SELECT name FROM main.sqlite_master"
+      old_temporary_tables, = @connection.query(temporary_tables_sql)
+      @connection.ingest("data", input_table, temporary: true)
+      new_temporary_tables, = @connection.query(temporary_tables_sql)
+      main_tables, = @connection.query(main_tables_sql)
+      assert_equal([
+                     [],
+                     [["data"]],
+                     [],
+                   ],
+                   [
+                     old_temporary_tables.raw_records,
+                     new_temporary_tables.raw_records,
+                     main_tables.raw_records,
+                   ])
+    end
+
+    def test_catalog
+      numbers = Arrow::Int64Array.new([10, 20, 30])
+      input_table = Arrow::Table.new(number: numbers)
+      @connection.query("ATTACH DATABASE ':memory:' AS other")
+      other_tables_sql = "SELECT name FROM other.sqlite_master"
+      main_tables_sql = "SELECT name FROM main.sqlite_master"
+      old_other_tables, = @connection.query(other_tables_sql)
+      @connection.ingest("data", input_table, catalog: "other")
+      new_other_tables, = @connection.query(other_tables_sql)
+      main_tables, = @connection.query(main_tables_sql)
+      assert_equal([
+                     [],
+                     [["data"]],
+                     [],
+                   ],
+                   [
+                     old_other_tables.raw_records,
+                     new_other_tables.raw_records,
+                     main_tables.raw_records,
+                   ])
+    end
+
+    def test_db_schema
+      numbers = Arrow::Int64Array.new([10, 20, 30])
+      input_table = Arrow::Table.new(number: numbers)
+      assert_raise(ADBC::Error::NotImplemented) do
+        @connection.ingest("data", input_table, db_schema: "other")
+      end
+    end
   end
 
   sub_test_case("#info") do
@@ -105,6 +194,7 @@ class ConnectionTest < Test::Unit::TestCase
       info = @connection.info
       [
         :vendor_version,
+        :driver_version,
         :driver_arrow_version,
       ].each do |version_name|
         next unless info.key?(version_name)
@@ -114,7 +204,7 @@ class ConnectionTest < Test::Unit::TestCase
                      vendor_name: "SQLite",
                      vendor_version: "X.Y.Z",
                      driver_name: "ADBC SQLite Driver",
-                     driver_version: "(unknown)",
+                     driver_version: "X.Y.Z",
                      driver_arrow_version: "X.Y.Z",
                      driver_adbc_version: ADBC::VERSION_1_1_0,
                    },
@@ -135,6 +225,15 @@ class ConnectionTest < Test::Unit::TestCase
       assert_equal({vendor_name: "SQLite"},
                    @connection.info(["VENDOR_NAME"]))
     end
+  end
+
+  def test_get_option
+    assert_equal("main",
+                 @connection.get_option("adbc.connection.catalog"))
+  end
+
+  def test_current_catalog
+    assert_equal("main", @connection.current_catalog)
   end
 
   def test_get_objects
@@ -169,7 +268,7 @@ class ConnectionTest < Test::Unit::TestCase
   end
 
   def test_driver_version
-    assert_equal("(unknown)", normalize_version(@connection.driver_version))
+    assert_equal("X.Y.Z", normalize_version(@connection.driver_version))
   end
 
   def test_driver_arrow_version
@@ -178,6 +277,6 @@ class ConnectionTest < Test::Unit::TestCase
 
   private
   def normalize_version(version)
-    version&.gsub(/\A\d+\.\d+\.\d+(?:-SNAPSHOT)?\z/, "X.Y.Z")
+    version&.gsub(/\Av?\d+\.\d+\.\d+(?:-SNAPSHOT)?\z/, "X.Y.Z")
   end
 end

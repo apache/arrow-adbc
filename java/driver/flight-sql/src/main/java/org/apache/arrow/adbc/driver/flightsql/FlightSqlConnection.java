@@ -237,38 +237,16 @@ public class FlightSqlConnection implements AdbcConnection {
       return key.cast(FlightSqlSessionUtil.toJson(fetchSessionOptionsOrEmpty()));
     }
 
-    final String prefix;
-    if (k.startsWith(FlightSqlConnectionProperties.SESSION_OPTION_BOOL_PREFIX)) {
-      prefix = FlightSqlConnectionProperties.SESSION_OPTION_BOOL_PREFIX;
-    } else if (k.startsWith(FlightSqlConnectionProperties.SESSION_OPTION_STRING_LIST_PREFIX)) {
-      prefix = FlightSqlConnectionProperties.SESSION_OPTION_STRING_LIST_PREFIX;
-    } else if (k.startsWith(FlightSqlConnectionProperties.SESSION_OPTION_PREFIX)) {
-      prefix = FlightSqlConnectionProperties.SESSION_OPTION_PREFIX;
-    } else {
+    final String prefix = FlightSqlSessionUtil.optionPrefix(k);
+    if (prefix == null) {
       return AdbcConnection.super.getOption(key);
     }
-
-    final String name = k.substring(prefix.length());
-    if (name.isEmpty()) {
-      throw AdbcException.invalidArgument("[Flight SQL] Session option name must not be empty");
-    }
-    if (!FlightSqlSessionUtil.supportsType(key, prefix)) {
+    final String name = FlightSqlSessionUtil.optionName(k, prefix);
+    final Class<?> expectedType = FlightSqlSessionUtil.expectedType(key, prefix);
+    if (expectedType == null) {
       return AdbcConnection.super.getOption(key);
     }
-
-    final Object raw =
-        FlightSqlSessionUtil.require(fetchSessionOptionsOrEmpty(), name)
-            .acceptVisitor(FlightSqlSessionUtil.TO_JAVA);
-    if (raw == null) {
-      throw new AdbcException(
-          "[Flight SQL] Session option not found: " + name,
-          null,
-          AdbcStatusCode.NOT_FOUND,
-          null,
-          0);
-    }
-    final T result = FlightSqlSessionUtil.cast(key, raw, name);
-    return result != null ? result : AdbcConnection.super.getOption(key);
+    return FlightSqlSessionUtil.getOption(key, name, expectedType, fetchSessionOptionsOrEmpty());
   }
 
   @Override
@@ -277,89 +255,34 @@ public class FlightSqlConnection implements AdbcConnection {
 
     if (k.startsWith(FlightSqlConnectionProperties.SESSION_OPTION_ERASE_PREFIX)) {
       final String name =
-          k.substring(FlightSqlConnectionProperties.SESSION_OPTION_ERASE_PREFIX.length());
+          FlightSqlSessionUtil.optionName(
+              k, FlightSqlConnectionProperties.SESSION_OPTION_ERASE_PREFIX);
       doSetSessionOption(name, SessionOptionValueFactory.makeEmptySessionOptionValue());
-
-    } else if (k.startsWith(FlightSqlConnectionProperties.SESSION_OPTION_BOOL_PREFIX)) {
-      if (value == null) {
-        throw invalidNullValue(k);
-      }
-      final String name =
-          k.substring(FlightSqlConnectionProperties.SESSION_OPTION_BOOL_PREFIX.length());
-      final boolean b;
-      if (key.getType() == Boolean.class) {
-        if (!(value instanceof Boolean)) {
-          throw invalidValueType(k, value, Boolean.class);
-        }
-        b = (Boolean) value;
-      } else if (key.getType() == String.class) {
-        if (!(value instanceof String)) {
-          throw invalidValueType(k, value, String.class);
-        }
-        b = FlightSqlSessionUtil.parseStrictBoolean((String) value, name);
-      } else {
-        AdbcConnection.super.setOption(key, value);
-        return;
-      }
-      doSetSessionOption(name, SessionOptionValueFactory.makeSessionOptionValue(b));
-
-    } else if (k.startsWith(FlightSqlConnectionProperties.SESSION_OPTION_STRING_LIST_PREFIX)) {
-      if (value == null) {
-        throw invalidNullValue(k);
-      }
-      final String name =
-          k.substring(FlightSqlConnectionProperties.SESSION_OPTION_STRING_LIST_PREFIX.length());
-      final String[] arr;
-      if (key.getType() == String[].class) {
-        if (!(value instanceof String[])) {
-          throw invalidValueType(k, value, String[].class);
-        }
-        arr = FlightSqlSessionUtil.validateStringArray((String[]) value);
-      } else if (key.getType() == String.class) {
-        if (!(value instanceof String)) {
-          throw invalidValueType(k, value, String.class);
-        }
-        arr = FlightSqlSessionUtil.parseJsonArray((String) value);
-      } else {
-        AdbcConnection.super.setOption(key, value);
-        return;
-      }
-      doSetSessionOption(name, SessionOptionValueFactory.makeSessionOptionValue(arr));
-
-    } else if (k.startsWith(FlightSqlConnectionProperties.SESSION_OPTION_PREFIX)) {
-      if (value == null) {
-        throw invalidNullValue(k);
-      }
-      final String name = k.substring(FlightSqlConnectionProperties.SESSION_OPTION_PREFIX.length());
-      final SessionOptionValue sv;
-      if (key.getType() == String.class) {
-        if (!(value instanceof String)) {
-          throw invalidValueType(k, value, String.class);
-        }
-        sv = SessionOptionValueFactory.makeSessionOptionValue((String) value);
-      } else if (key.getType() == Long.class) {
-        if (!(value instanceof Long)) {
-          throw invalidValueType(k, value, Long.class);
-        }
-        sv = SessionOptionValueFactory.makeSessionOptionValue((Long) value);
-      } else if (key.getType() == Double.class) {
-        if (!(value instanceof Double)) {
-          throw invalidValueType(k, value, Double.class);
-        }
-        sv = SessionOptionValueFactory.makeSessionOptionValue((Double) value);
-      } else {
-        AdbcConnection.super.setOption(key, value);
-        return;
-      }
-      doSetSessionOption(name, sv);
-
-    } else if (k.equals(FlightSqlConnectionProperties.SESSION_OPTIONS)) {
+      return;
+    }
+    if (k.equals(FlightSqlConnectionProperties.SESSION_OPTIONS)) {
       throw AdbcException.notImplemented(
           "[Flight SQL] adbc.flight.sql.session.options is read-only");
-
-    } else {
-      AdbcConnection.super.setOption(key, value);
     }
+
+    final String prefix = FlightSqlSessionUtil.optionPrefix(k);
+    if (prefix == null) {
+      AdbcConnection.super.setOption(key, value);
+      return;
+    }
+    final String name = FlightSqlSessionUtil.optionName(k, prefix);
+    if (value == null) {
+      throw invalidNullValue(k);
+    }
+    final Class<?> expectedType = FlightSqlSessionUtil.expectedType(key, prefix);
+    if (expectedType == null) {
+      AdbcConnection.super.setOption(key, value);
+      return;
+    }
+    if (!key.getType().isInstance(value)) {
+      throw invalidValueType(k, value, key.getType());
+    }
+    doSetSessionOption(name, FlightSqlSessionUtil.toFlightValue(name, expectedType, value));
   }
 
   private static AdbcException invalidNullValue(String key) {
@@ -418,9 +341,6 @@ public class FlightSqlConnection implements AdbcConnection {
   }
 
   private void doSetSessionOption(String name, SessionOptionValue value) throws AdbcException {
-    if (name.isEmpty()) {
-      throw AdbcException.invalidArgument("[Flight SQL] Session option name must not be empty");
-    }
     final SetSessionOptionsResult result;
     try {
       result =

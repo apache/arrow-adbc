@@ -21,8 +21,8 @@ source "${SOURCE_DIR}/versions.env"
 update_versions() {
   local type=$1
 
-  local conda_version="${VERSION_NATIVE}"
   local csharp_version="${VERSION_CSHARP}"
+  local csharp_core_version="${VERSION_CSHARP_CORE}"
   local js_version="${VERSION_JS}"
   local linux_version="${RELEASE}"
   local rust_version="${VERSION_CSHARP}"
@@ -62,8 +62,8 @@ update_versions() {
 
   header "Updating versions for release ${RELEASE}"
   echo "C: ${c_version}"
-  echo "Conda: ${conda_version}"
-  echo "C#: ${csharp_version}"
+  echo "C# (core): ${csharp_core_version}"
+  echo "C# (drivers): ${csharp_version}"
   echo "Docs: ${docs_version}"
   echo "GLib/Ruby: ${glib_version}"
   echo "Java: ${java_version}"
@@ -84,14 +84,12 @@ update_versions() {
   git add meson.build
   popd
 
-  pushd "${ADBC_DIR}/ci/conda/"
-  sed -i.bak -E "s/version: .+/version: ${conda_version}/g" meta.yaml
-  rm meta.yaml.bak
-  git add meta.yaml
-  popd
-
   sed -i.bak \
     -E "s|<VersionPrefix>.+</VersionPrefix>|<VersionPrefix>${csharp_version}</VersionPrefix>|" \
+    "${ADBC_DIR}/csharp/Directory.Build.props"
+  rm "${ADBC_DIR}/csharp/Directory.Build.props.bak"
+  sed -i.bak \
+    -E "s|<AdbcCoreVersionPrefix>.+</AdbcCoreVersionPrefix>|<AdbcCoreVersionPrefix>${csharp_core_version}</AdbcCoreVersionPrefix>|" \
     "${ADBC_DIR}/csharp/Directory.Build.props"
   rm "${ADBC_DIR}/csharp/Directory.Build.props.bak"
   sed -i.bak \
@@ -162,6 +160,7 @@ update_versions() {
     package.json
   rm package.json.bak
   npx --yes napi version
+  npm run fix # napi doesn't add trailing newlines, so reformat now
   sed -i.bak -E "s/^version = \".+\"/version = \"${js_version}\"/" Cargo.toml
   rm Cargo.toml.bak
   npm i --package-lock-only

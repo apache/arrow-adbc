@@ -18,8 +18,10 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -93,9 +95,18 @@ class PostgresConnection {
   std::shared_ptr<PostgresDatabase> database_;
   std::shared_ptr<PostgresTypeResolver> type_resolver_;
   PGconn* conn_;
+#ifdef LIBPQ_HAS_ASYNC_CANCEL
+  PGcancelConn* cancel_;
+  std::mutex cancel_mutex_;
+#else
   PGcancel* cancel_;
+#endif
   bool autocommit_;
   bool use_copy_;
   std::vector<std::pair<std::string, std::string>> post_init_options_;
+  // Signal cancellation so we can check it in between queries.
+  // Otherwise, a cancel that arrived in between queries would mean
+  // the operation would never be cancelled
+  std::atomic<bool> cancelled_{false};
 };
 }  // namespace adbcpq

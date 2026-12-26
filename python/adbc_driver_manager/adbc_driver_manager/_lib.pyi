@@ -19,11 +19,14 @@
 
 import enum
 import pathlib
+import sys
 import typing
-from typing import Any, List, Optional, Tuple, Union
+from typing import Any, List, Optional, ParamSpec, Tuple, Union
 
-import typing_extensions
-from typing_extensions import CapsuleType
+if sys.version_info >= (3, 13):
+    from types import CapsuleType
+else:
+    from typing_extensions import CapsuleType
 
 INGEST_OPTION_MODE: str
 INGEST_OPTION_MODE_APPEND: str
@@ -106,11 +109,16 @@ class AdbcDatabase(_AdbcHandle):
     ) -> None: ...
 
 class AdbcInfoCode(enum.IntEnum):
+    DRIVER_ADBC_VERSION = ...
     DRIVER_ARROW_VERSION = ...
     DRIVER_NAME = ...
     DRIVER_VERSION = ...
     VENDOR_ARROW_VERSION = ...
     VENDOR_NAME = ...
+    VENDOR_SQL = ...
+    VENDOR_SUBSTRAIT = ...
+    VENDOR_SUBSTRAIT_MAX_VERSION = ...
+    VENDOR_SUBSTRAIT_MIN_VERSION = ...
     VENDOR_VERSION = ...
 
 class AdbcStatement(_AdbcHandle):
@@ -236,7 +244,7 @@ def _test_error(
     sqlstate: Optional[str],
 ) -> Error: ...
 
-_P = typing_extensions.ParamSpec("_P")
+_P = ParamSpec("_P")
 _T = typing.TypeVar("_T")
 
 def _blocking_call(

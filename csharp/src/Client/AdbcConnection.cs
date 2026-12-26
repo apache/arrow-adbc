@@ -21,6 +21,7 @@ using System.Data;
 using System.Data.Common;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq;
+using System.Runtime.ExceptionServices;
 using Apache.Arrow.Ipc;
 using Apache.Arrow.Types;
 using GetObjectsDepth = Apache.Arrow.Adbc.AdbcConnection.GetObjectsDepth;
@@ -33,6 +34,7 @@ namespace Apache.Arrow.Adbc.Client
     public sealed class AdbcConnection : DbConnection
     {
         private AdbcDatabase? adbcDatabase;
+        private bool ownsDatabase;
         private Adbc.AdbcConnection? adbcConnectionInternal;
         private TimeoutValue? connectionTimeoutValue;
 
@@ -177,10 +179,17 @@ namespace Apache.Arrow.Adbc.Client
 
         protected override void Dispose(bool disposing)
         {
-            this.adbcConnectionInternal?.Dispose();
-            this.adbcConnectionInternal = null;
-
-            base.Dispose(disposing);
+            try
+            {
+                if (disposing)
+                {
+                    CloseInternal(suppressRollbackException: true);
+                }
+            }
+            finally
+            {
+                base.Dispose(disposing);
+            }
         }
 
         public override void Open()
@@ -197,18 +206,93 @@ namespace Apache.Arrow.Adbc.Client
                     throw new InvalidOperationException("The ADBC driver is not specified");
                 }
 
-                this.adbcDatabase = this.AdbcDriver.Open(this.adbcConnectionParameters);
-                this.adbcConnectionInternal = this.adbcDatabase.Connect(this.adbcConnectionOptions);
+                AdbcDatabase database = this.AdbcDriver.Open(this.adbcConnectionParameters);
+                try
+                {
+                    this.adbcConnectionInternal = database.Connect(this.adbcConnectionOptions);
+                    this.adbcDatabase = database;
+                    this.ownsDatabase = true;
+                }
+                catch
+                {
+                    try
+                    {
+                        database.Dispose();
+                    }
+                    catch
+                    {
+                        // Preserve the original connection failure if cleanup also throws.
+                    }
+
+                    throw;
+                }
             }
         }
 
         public override void Close()
         {
-            if (this.currentTransaction != null)
+            CloseInternal(suppressRollbackException: false);
+        }
+
+        private void CloseInternal(bool suppressRollbackException)
+        {
+            Adbc.AdbcConnection? connection = this.adbcConnectionInternal;
+            AdbcDatabase? database = this.adbcDatabase;
+            bool disposeDatabase = this.ownsDatabase;
+            ExceptionDispatchInfo? firstException = null;
+
+            try
             {
-                this.currentTransaction.Rollback();
+                if (this.currentTransaction != null)
+                {
+                    this.currentTransaction.Rollback();
+                }
             }
-            this.Dispose();
+            catch (Exception ex)
+            {
+                if (!suppressRollbackException)
+                {
+                    firstException = ExceptionDispatchInfo.Capture(ex);
+                }
+            }
+            finally
+            {
+                this.currentTransaction = null;
+                this.adbcConnectionInternal = null;
+                this.adbcDatabase = null;
+                this.ownsDatabase = false;
+
+                try
+                {
+                    connection?.Dispose();
+                }
+                catch (Exception ex)
+                {
+                    if (firstException == null)
+                    {
+                        firstException = ExceptionDispatchInfo.Capture(ex);
+                    }
+                }
+                finally
+                {
+                    if (disposeDatabase)
+                    {
+                        try
+                        {
+                            database?.Dispose();
+                        }
+                        catch (Exception ex)
+                        {
+                            if (firstException == null)
+                            {
+                                firstException = ExceptionDispatchInfo.Capture(ex);
+                            }
+                        }
+                    }
+                }
+            }
+
+            firstException?.Throw();
         }
 
         public override ConnectionState State

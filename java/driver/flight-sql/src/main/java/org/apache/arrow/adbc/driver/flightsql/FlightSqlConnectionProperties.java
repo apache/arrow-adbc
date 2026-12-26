@@ -36,9 +36,18 @@ public interface FlightSqlConnectionProperties {
       new TypedKey<>("adbc.flight.sql.rpc.with_cookie_middleware", Boolean.class);
   String RPC_CALL_HEADER_PREFIX = "adbc.flight.sql.rpc.call_header.";
 
+  /** Read-only JSON object containing the session options, retrieved with a String key. */
   String SESSION_OPTIONS = "adbc.flight.sql.session.options";
+
+  /** Append the option name and use a String, Long, or Double key matching its Flight type. */
   String SESSION_OPTION_PREFIX = "adbc.flight.sql.session.option.";
+
+  /** Append the option name and use a Boolean key or a String key with "true" or "false". */
   String SESSION_OPTION_BOOL_PREFIX = "adbc.flight.sql.session.optionbool.";
+
+  /** Append the option name and use a String[] key or a String key with a JSON string array. */
   String SESSION_OPTION_STRING_LIST_PREFIX = "adbc.flight.sql.session.optionstringlist.";
+
+  /** Append the option name to erase it with setOption. The supplied value is ignored. */
   String SESSION_OPTION_ERASE_PREFIX = "adbc.flight.sql.session.optionerase.";
 }

@@ -363,16 +363,20 @@ struct BindStream {
 
     PGresult* result = PQgetResult(pg_conn);
     ExecStatusType pg_status = PQresultStatus(result);
+    Status status = Status::Ok();
     if (pg_status != PGRES_COMMAND_OK) {
-      Status status =
-          MakeStatus(result, "[libpq] Failed to execute COPY statement: {} {}",
-                     PQresStatus(pg_status), PQerrorMessage(pg_conn));
-      PQclear(result);
-      return status;
+      status = MakeStatus(result, "[libpq] Failed to execute COPY statement: {} {}",
+                          PQresStatus(pg_status), PQerrorMessage(pg_conn));
     }
-
     PQclear(result);
-    return Status::Ok();
+
+    // Drain remaining responses. Until PQgetResult() returns NULL, libpq reports the
+    // transaction status as PQTRANS_ACTIVE, and the next EnsureTransaction() would
+    // send a redundant BEGIN inside the open transaction.
+    while ((result = PQgetResult(pg_conn)) != nullptr) {
+      PQclear(result);
+    }
+    return status;
   }
 
   Status FlushCopyWriterToConn(PGconn* pg_conn, const PostgresCopyStreamWriter& writer) {

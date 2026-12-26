@@ -139,7 +139,7 @@ namespace Apache.Arrow.Adbc.Tracing
             using Activity? activity = StartActivityInternal(activityName, ActivitySource, traceParent ?? TraceParent);
             try
             {
-                await call(activity);
+                await call(activity).ConfigureAwait(false);
                 if (activity?.Status == ActivityStatusCode.Unset) activity?.SetStatus(ActivityStatusCode.Ok);
             }
             catch (Exception ex)
@@ -168,7 +168,7 @@ namespace Apache.Arrow.Adbc.Tracing
             using Activity? activity = StartActivityInternal(activityName, ActivitySource, traceParent ?? TraceParent);
             try
             {
-                T? result = await call(activity);
+                T? result = await call(activity).ConfigureAwait(false);
                 if (activity?.Status == ActivityStatusCode.Unset) activity?.SetStatus(ActivityStatusCode.Ok);
                 return result;
             }
@@ -198,7 +198,7 @@ namespace Apache.Arrow.Adbc.Tracing
             using Activity? activity = StartActivityInternal(activityName, activitySource, traceParent);
             try
             {
-                await call(activity);
+                await call(activity).ConfigureAwait(false);
                 if (activity?.Status == ActivityStatusCode.Unset) activity?.SetStatus(ActivityStatusCode.Ok);
             }
             catch (Exception ex)
@@ -228,7 +228,7 @@ namespace Apache.Arrow.Adbc.Tracing
             using Activity? activity = StartActivityInternal(activityName, activitySource, traceParent);
             try
             {
-                T? result = await call(activity);
+                T? result = await call(activity).ConfigureAwait(false);
                 if (activity?.Status == ActivityStatusCode.Unset) activity?.SetStatus(ActivityStatusCode.Ok);
                 return result;
             }

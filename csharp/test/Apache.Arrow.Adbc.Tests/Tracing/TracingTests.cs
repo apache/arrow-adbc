@@ -20,6 +20,8 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
+using System.Threading;
 using System.Threading.Tasks;
 using Apache.Arrow.Adbc.Tracing;
 using Apache.Arrow.Ipc;
@@ -304,6 +306,139 @@ namespace Apache.Arrow.Adbc.Tests.Tracing
             Assert.Single(exportedActivities);
             var activity3 = exportedActivities.First();
             Assert.Equal(connectionTraceParent, activity3.ParentId);
+        }
+
+        [Fact]
+        internal void TraceActivityAsyncDoesNotDeadlockUnderBlockedSynchronizationContext()
+        {
+            string activitySourceName = NewName();
+            Queue<Activity> exportedActivities = new();
+            using TracerProvider provider = Sdk.CreateTracerProviderBuilder()
+                .AddSource(activitySourceName)
+                .AddTestActivityQueueExporter(exportedActivities)
+                .Build();
+
+            using ActivityTrace trace = new(activitySourceName);
+
+            RunOnBlockedSynchronizationContext(tcs => trace.TraceActivityAsync(
+                async _ => { await tcs.Task.ConfigureAwait(false); },
+                "instance-void"));
+            int instanceResult = RunOnBlockedSynchronizationContext(tcs => trace.TraceActivityAsync(
+                async _ =>
+                {
+                    await tcs.Task.ConfigureAwait(false);
+                    return 42;
+                },
+                "instance-result"));
+            Assert.Equal(42, instanceResult);
+
+            RunOnBlockedSynchronizationContext(tcs => ActivityTrace.TraceActivityAsync(
+                trace.ActivitySource,
+                async _ => { await tcs.Task.ConfigureAwait(false); },
+                "static-void"));
+            int staticResult = RunOnBlockedSynchronizationContext(tcs => ActivityTrace.TraceActivityAsync(
+                trace.ActivitySource,
+                async _ =>
+                {
+                    await tcs.Task.ConfigureAwait(false);
+                    return 99;
+                },
+                "static-result"));
+            Assert.Equal(99, staticResult);
+
+            Assert.Equal(
+                ["instance-void", "instance-result", "static-void", "static-result"],
+                exportedActivities.Select(activity => activity.OperationName).ToArray());
+            Assert.All(exportedActivities, activity => Assert.Equal(ActivityStatusCode.Ok, activity.Status));
+        }
+
+        [Fact]
+        internal void TraceActivityAsyncFaultedDoesNotDeadlockUnderBlockedSynchronizationContext()
+        {
+            string activitySourceName = NewName();
+            Queue<Activity> exportedActivities = new();
+            using TracerProvider provider = Sdk.CreateTracerProviderBuilder()
+                .AddSource(activitySourceName)
+                .AddTestActivityQueueExporter(exportedActivities)
+                .Build();
+
+            using ActivityTrace trace = new(activitySourceName);
+            InvalidOperationException expected = new("boom");
+
+            AggregateException ex = Assert.Throws<AggregateException>(() =>
+                RunOnBlockedSynchronizationContext(
+                    tcs => trace.TraceActivityAsync(
+                        async _ => { await tcs.Task.ConfigureAwait(false); },
+                        "instance-fault"),
+                    tcs => tcs.SetException(expected)));
+            Assert.Same(expected, ex.InnerException);
+
+            Activity exported = Assert.Single(exportedActivities);
+            Assert.Equal("instance-fault", exported.OperationName);
+            Assert.Equal(ActivityStatusCode.Error, exported.Status);
+            Assert.Contains(exported.Events, activityEvent => activityEvent.Name == "exception");
+        }
+
+        private static T RunOnBlockedSynchronizationContext<T>(
+            Func<TaskCompletionSource<bool>, Task<T>> invoke,
+            Action<TaskCompletionSource<bool>>? complete = null)
+        {
+            Task<T>? task = null;
+            Func<TaskCompletionSource<bool>, Task> run = tcs => task = invoke(tcs);
+            RunOnBlockedSynchronizationContext(run, complete);
+            return task!.GetAwaiter().GetResult();
+        }
+
+        private static void RunOnBlockedSynchronizationContext(
+            Func<TaskCompletionSource<bool>, Task> invoke,
+            Action<TaskCompletionSource<bool>>? complete = null)
+        {
+            BlockedSynchronizationContext syncContext = new();
+            TaskCompletionSource<bool> tcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            bool completed = false;
+            Exception? threadException = null;
+
+            Thread thread = new(() =>
+            {
+                SynchronizationContext.SetSynchronizationContext(syncContext);
+                try
+                {
+                    Task task = invoke(tcs);
+                    ThreadPool.QueueUserWorkItem(_ => (complete ?? (source => source.SetResult(true)))(tcs));
+                    completed = task.Wait(TimeSpan.FromSeconds(30));
+                }
+                catch (Exception ex)
+                {
+                    threadException = ex;
+                }
+            });
+
+            thread.Start();
+            thread.Join();
+
+            Assert.True(syncContext.PostCount == 0, "The continuation was posted to the blocked caller's SynchronizationContext.");
+
+            if (threadException == null)
+            {
+                Assert.True(completed, "The task did not complete within the timeout.");
+            }
+
+            if (threadException != null)
+            {
+                ExceptionDispatchInfo.Capture(threadException).Throw();
+            }
+        }
+
+        private sealed class BlockedSynchronizationContext : SynchronizationContext
+        {
+            private int _postCount;
+
+            public int PostCount => Volatile.Read(ref _postCount);
+
+            public override void Post(SendOrPostCallback d, object? state)
+            {
+                Interlocked.Increment(ref _postCount);
+            }
         }
 
         internal static string NewName() => Guid.NewGuid().ToString().Replace("-", "").ToLower();
