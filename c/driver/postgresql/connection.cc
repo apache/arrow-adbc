@@ -40,6 +40,7 @@
 #include <fmt/format.h>
 #include <libpq-fe.h>
 
+#include "codegen/pgtype.h"
 #include "database.h"
 #include "driver/common/utils.h"
 #include "driver/framework/objects.h"
@@ -95,16 +96,18 @@ static const char* kTablesQueryAll = R"sql(
 )sql";
 
 // Parameterized on schema_name, table_name
-static const char* kColumnsQueryAll =
-    "SELECT attr.attname, attr.attnum, "
-    "pg_catalog.col_description(cls.oid, attr.attnum), "
-    "typ.typname "
-    "FROM pg_catalog.pg_attribute AS attr "
-    "INNER JOIN pg_catalog.pg_class AS cls ON attr.attrelid = cls.oid "
-    "INNER JOIN pg_catalog.pg_namespace AS nsp ON nsp.oid = cls.relnamespace "
-    "INNER JOIN pg_catalog.pg_type AS typ ON attr.atttypid = typ.oid "
-    "WHERE attr.attnum > 0 AND NOT attr.attisdropped "
-    "AND nsp.nspname = $1 AND cls.relname = $2";
+static const char* kColumnsQueryAll = R"sql(
+    SELECT attr.attname, attr.attnum, pg_catalog.col_description(cls.oid, attr.attnum),
+           typ.typname, attr.atttypid, attr.atttypmod, typ.typtype,
+           typ.typbasetype, typ.typtypmod, typ.typelem,
+           typ.typinput = 'pg_catalog.array_in'::regproc, typ.typnamespace = 11
+    FROM pg_catalog.pg_attribute attr
+    JOIN pg_catalog.pg_class cls ON attr.attrelid = cls.oid
+    JOIN pg_catalog.pg_namespace nsp ON nsp.oid = cls.relnamespace
+    JOIN pg_catalog.pg_type typ ON attr.atttypid = typ.oid
+    WHERE attr.attnum > 0 AND NOT attr.attisdropped
+      AND nsp.nspname = $1 AND cls.relname = $2
+)sql";
 
 // Parameterized on schema_name, table_name
 static const char* kConstraintsQueryAll =
@@ -180,6 +183,157 @@ static const char* kConstraintsQueryAll =
     "    conname, contype, colnames, NULL, NULL, NULL "
     "FROM other_constraints";
 
+constexpr std::optional<int16_t> XdbcOid(uint32_t oid) {
+  if (oid > INT16_MAX) return std::nullopt;
+  return static_cast<int16_t>(oid);
+}
+
+static_assert(XdbcOid(32767) == 32767);
+static_assert(!XdbcOid(32768));
+static_assert(!XdbcOid(UINT32_MAX));
+
+// Sign extend PostgreSQL's 11-bit numeric scale after removing VARHDRSZ.
+constexpr int16_t NumericScale(int32_t packed) {
+  return static_cast<int16_t>(((packed & 0x7ff) ^ 0x400) - 0x400);
+}
+
+static_assert(NumericScale((10 << 16) | 0x7fe) == -2);
+
+// PostgreSQL interval typmods encode a mask of datetime fields in the
+// upper half. Flight SQL interval subcodes follow SQL_CODE_YEAR etc.
+adbc::driver::XdbcDatetimeSubcode IntervalSubcode(int32_t modifier) {
+  using adbc::driver::XdbcDatetimeSubcode;
+  constexpr int month = 1 << 1, year = 1 << 2, day = 1 << 3;
+  constexpr int hour = 1 << 10, minute = 1 << 11, second = 1 << 12;
+  switch (static_cast<uint32_t>(modifier) >> 16) {
+    case year:
+      return XdbcDatetimeSubcode::kYear;
+    case month:
+      return XdbcDatetimeSubcode::kMonth;
+    case day:
+      return XdbcDatetimeSubcode::kDay;
+    case hour:
+      return XdbcDatetimeSubcode::kHour;
+    case minute:
+      return XdbcDatetimeSubcode::kMinute;
+    case second:
+      return XdbcDatetimeSubcode::kSecond;
+    case year | month:
+      return XdbcDatetimeSubcode::kYearToMonth;
+    case day | hour:
+      return XdbcDatetimeSubcode::kDayToHour;
+    case day | hour | minute:
+      return XdbcDatetimeSubcode::kDayToMinute;
+    case day | hour | minute | second:
+      return XdbcDatetimeSubcode::kDayToSecond;
+    case hour | minute:
+      return XdbcDatetimeSubcode::kHourToMinute;
+    case hour | minute | second:
+      return XdbcDatetimeSubcode::kHourToSecond;
+    case minute | second:
+      return XdbcDatetimeSubcode::kMinuteToSecond;
+    default:
+      return XdbcDatetimeSubcode::kUnknown;
+  }
+}
+
+// Keep the declared identity separate from the resolved base or element type.
+// Sizes follow pgJDBC TypeInfoCache.getPrecision and getDisplaySize.
+adbc::driver::GetObjectsHelper::ColumnXdbc ColumnMetadata(uint32_t oid,
+                                                          std::string_view name,
+                                                          std::string_view base,
+                                                          std::string_view kind,
+                                                          int32_t modifier, bool array) {
+  using adbc::driver::XdbcDataType;
+  using adbc::driver::XdbcDatetimeSubcode;
+
+  adbc::driver::GetObjectsHelper::ColumnXdbc out;
+  out.xdbc_data_type = XdbcOid(oid);
+  out.xdbc_type_name = name;
+  out.xdbc_column_size = INT32_MAX;
+  auto& size = out.xdbc_column_size;
+  auto& scale = out.xdbc_decimal_digits;
+  std::optional<XdbcDatetimeSubcode> sub;
+  XdbcDataType type = XdbcDataType::kUnknown;
+  if (kind == "c") {
+    type = XdbcDataType::kStruct;
+  } else if (kind == "e" || base == "text" || base == "name") {
+    type = XdbcDataType::kVarchar;
+  } else if (base == "int2" || base == "int4" || base == "int8" || base == "oid") {
+    type = base == "int2"   ? XdbcDataType::kSmallint
+           : base == "int4" ? XdbcDataType::kInteger
+                            : XdbcDataType::kBigint;
+    size = base == "int2" ? 5 : base == "int8" ? 19 : 10;
+    scale = 0;
+  } else if (base == "float4" || base == "float8") {
+    type = base == "float4" ? XdbcDataType::kReal : XdbcDataType::kDouble;
+    size = base == "float4" ? 8 : 17;
+  } else if (base == "numeric") {
+    type = XdbcDataType::kNumeric;
+    size = 0;
+    if (modifier >= 4) {
+      const int32_t packed = modifier - 4;
+      size = packed >> 16;
+      scale = NumericScale(packed);
+    }
+  } else if (base == "money") {
+    type = XdbcDataType::kDecimal;
+  } else if (base == "bool" || base == "char") {
+    type = base == "bool" ? XdbcDataType::kBoolean : XdbcDataType::kChar;
+    size = 1;
+  } else if (base == "varchar" || base == "bpchar") {
+    type = base == "varchar" ? XdbcDataType::kVarchar : XdbcDataType::kChar;
+    if (modifier >= 4) size = modifier - 4;
+  } else if (base == "bit" || base == "varbit") {
+    type = XdbcDataType::kBit;
+    if (modifier >= 0) size = modifier;
+  } else if (base == "bytea") {
+    type = XdbcDataType::kVarbinary;
+  } else if (base == "uuid") {
+    type = XdbcDataType::kUuid;
+  } else if (base == "xml") {
+    type = XdbcDataType::kXml;
+  } else if (base == "json" || base == "jsonb") {
+    type = XdbcDataType::kJson;
+  } else if (base == "date") {
+    type = XdbcDataType::kDatetime;
+    sub = XdbcDatetimeSubcode::kDate;
+    size = 13;
+  } else if (base == "time" || base == "timetz" || base == "timestamp" ||
+             base == "timestamptz") {
+    type = XdbcDataType::kDatetime;
+    const bool time = base == "time" || base == "timetz";
+    const bool zone = base == "timetz" || base == "timestamptz";
+    sub = time ? (zone ? XdbcDatetimeSubcode::kTimeWithTimezone
+                       : XdbcDatetimeSubcode::kTime)
+               : (zone ? XdbcDatetimeSubcode::kTimestampWithTimezone
+                       : XdbcDatetimeSubcode::kTimestamp);
+    scale = modifier < 0 ? 6 : modifier;
+    // pgJDBC budgets two fractional digits for precision one.
+    const int fraction = *scale == 0 ? 0 : *scale == 1 ? 3 : *scale + 1;
+    size = (time ? 8 : 22) + (zone ? 6 : 0) + fraction;
+  } else if (base == "interval") {
+    type = XdbcDataType::kInterval;
+    size = 49;
+    sub = IntervalSubcode(modifier);
+    if (*sub == XdbcDatetimeSubcode::kUnknown || *sub == XdbcDatetimeSubcode::kSecond ||
+        *sub == XdbcDatetimeSubcode::kDayToSecond ||
+        *sub == XdbcDatetimeSubcode::kHourToSecond ||
+        *sub == XdbcDatetimeSubcode::kMinuteToSecond) {
+      const int precision = modifier & 0xffff;
+      scale = precision == 0xffff ? 6 : precision;
+    }
+  }
+  if (array) {
+    type = XdbcDataType::kArray;
+    scale.reset();
+    sub.reset();
+  }
+  if (sub) out.xdbc_datetime_sub = static_cast<int16_t>(*sub);
+  out.xdbc_sql_data_type = static_cast<int16_t>(type);
+  return out;
+}
+
 class PostgresGetObjectsHelper : public adbc::driver::GetObjectsHelper {
  public:
   PostgresGetObjectsHelper(PGconn* conn, const std::atomic<bool>& cancelled)
@@ -190,8 +344,8 @@ class PostgresGetObjectsHelper : public adbc::driver::GetObjectsHelper {
         some_schemas_(conn, SchemaQuery()),
         all_tables_(conn, kTablesQueryAll),
         some_tables_(conn, TablesQuery()),
-        all_columns_(conn, kColumnsQueryAll),
-        some_columns_(conn, ColumnsQuery()),
+        all_columns_(conn, ColumnsQuery(false)),
+        some_columns_(conn, ColumnsQuery(true)),
         all_constraints_(conn, kConstraintsQueryAll),
         some_constraints_(conn, ConstraintsQuery()),
         cancelled_(cancelled) {}
@@ -333,12 +487,35 @@ class PostgresGetObjectsHelper : public adbc::driver::GetObjectsHelper {
     if (!next_column_[2].is_null) {
       col.remarks = next_column_[2].value();
     }
-    if (!next_column_[3].is_null) {
-      if (!col.xdbc) {
-        col.xdbc = adbc::driver::GetObjectsHelper::ColumnXdbc();
+    int64_t oid, modifier;
+    UNWRAP_RESULT(oid, next_column_[4].ParseInteger());
+    UNWRAP_RESULT(modifier, next_column_[5].ParseInteger());
+    const auto name = next_column_[3].value();
+    const auto kind = next_column_[6].value();
+    const bool array = next_column_[10].value() == "t";
+    // Only match built-in names in pg_catalog.
+    std::string_view base = next_column_[11].value() == "t" ? name : std::string_view{};
+
+    // Like pgJDBC and psqlODBC, resolve only the immediate domain base.
+    // The catalog row also identifies array elements without another query.
+    if (kind == "d" || array) {
+      int64_t base_oid;
+      if (kind == "d") {
+        UNWRAP_RESULT(base_oid, next_column_[7].ParseInteger());
+        UNWRAP_RESULT(modifier, next_column_[8].ParseInteger());
+      } else {
+        UNWRAP_RESULT(base_oid, next_column_[9].ParseInteger());
       }
-      col.xdbc->xdbc_type_name = next_column_[3].value();
+      base = {};
+      for (const auto& item : kBuiltinTypeItems) {
+        if (item.oid == base_oid) {
+          base = item.typname;
+          break;
+        }
+      }
     }
+    col.xdbc = ColumnMetadata(static_cast<uint32_t>(oid), name, base, kind,
+                              static_cast<int32_t>(modifier), array);
 
     return col;
   }
@@ -444,8 +621,9 @@ class PostgresGetObjectsHelper : public adbc::driver::GetObjectsHelper {
   }
 
   // Parameterized on schema_name, table_name, column_name
-  static std::string ColumnsQuery() {
-    return std::string(kColumnsQueryAll) + " AND attr.attname LIKE $3";
+  static std::string ColumnsQuery(bool filtered) {
+    return std::string(kColumnsQueryAll) + (filtered ? " AND attr.attname LIKE $3" : "") +
+           " ORDER BY attr.attnum";
   }
 
   // Parameterized on schema_name, table_name, column_name
