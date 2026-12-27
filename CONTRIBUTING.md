@@ -563,6 +563,17 @@ changes or "test plans".
 
 Note that we enforce a limit on the number of open pull requests.
 
+## Updating the Workflow Lockfile
+
+After changing `uses:` in a workflow or adding a workflow, update
+`.github/workflows/actions.lock`:
+
+```shell
+$ gh extension install github/gh-actions-lock  # once
+$ gh actions-lock --no-narrow
+$ gh actions-lock --no-narrow --relock  # to update allowlist-check@main, if needed
+```
+
 ## Re-generating 3rd Party Licenses
 
 See ci/licenses/README.md.
