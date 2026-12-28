@@ -74,6 +74,7 @@ function build_drivers {
     mkdir -p ${build_dir}
     pushd ${build_dir}
     cmake \
+        -DCMAKE_BUILD_TYPE="${CMAKE_BUILD_TYPE}" \
         -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
         -DCMAKE_INSTALL_LIBDIR=lib \
         -DCMAKE_INSTALL_PREFIX=${build_dir} \
