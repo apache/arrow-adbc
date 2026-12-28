@@ -63,6 +63,17 @@ fn test_database_implicit_uri() {
     common::test_database(&database);
 }
 
+// Regression test for #5187: failed initialization should still release the database.
+#[test]
+fn test_database_init_failure() {
+    let mut driver = get_driver();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("missing").join("db.sqlite");
+    let opts = [(OptionDatabase::Uri, path.to_str().unwrap().into())];
+    let error = driver.new_database_with_opts(opts).err().unwrap();
+    assert_eq!(error.status, Status::IO);
+}
+
 #[test]
 fn test_database_get_option() {
     let mut driver = get_driver();
