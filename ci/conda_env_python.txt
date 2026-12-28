@@ -17,6 +17,7 @@
 
 cython
 libpython
+mypy >=1.18.1
 # nodejs is required by pyright
 nodejs >=13.0.0
 pandas

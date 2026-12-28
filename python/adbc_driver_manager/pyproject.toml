@@ -58,3 +58,7 @@ xfail_strict = true
 [tool.setuptools]
 packages = ["adbc_driver_manager"]
 py-modules = ["adbc_driver_manager"]
+
+[[tool.mypy.overrides]]
+module = ["pandas", "pyarrow", "pyarrow.*"]
+ignore_missing_imports = true
