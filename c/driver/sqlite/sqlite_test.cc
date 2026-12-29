@@ -1388,7 +1388,6 @@ TEST_F(SqliteReaderTest, InferOneParamStream) {
 }
 
 TEST_F(SqliteReaderTest, EmptyParams) {
-TEST_F(SqliteReaderTest, EmptyParams) {
   // Regression test for https://github.com/apache/arrow-adbc/issues/5179
   adbc_validation::StreamReader reader;
   Handle<struct ArrowSchema> schema;
