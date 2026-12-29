@@ -25,6 +25,7 @@ set -e
 : ${BUILD_DRIVER_SQLITE:=${BUILD_ALL}}
 
 : ${PYRIGHT_OPTIONS:=""}
+: ${STUBTEST_OPTIONS:=""}
 
 main() {
     local -r source_dir="${1}"
@@ -39,6 +40,26 @@ main() {
 
     if [[ "${BUILD_DRIVER_MANAGER}" -gt 0 ]]; then
         if ! pyright ${PYRIGHT_OPTIONS} "${source_dir}/python/adbc_driver_manager"; then
+            status=1
+        fi
+
+        local -a stub_modules=()
+        local stub
+        for stub in "${source_dir}/python/adbc_driver_manager/adbc_driver_manager/"*.pyi; do
+            if [[ -f "${stub}" ]]; then
+                stub_modules+=("adbc_driver_manager.$(basename "${stub}" .pyi)")
+            fi
+        done
+        if [[ ${#stub_modules[@]} -eq 0 ]]; then
+            echo "Error: no .pyi stub files found in ${source_dir}/python/adbc_driver_manager/adbc_driver_manager" >&2
+            status=1
+        elif ! MYPYPATH="${source_dir}/python/adbc_driver_manager${MYPYPATH:+:${MYPYPATH}}" \
+            stubtest \
+            --ignore-disjoint-bases \
+            --mypy-config-file "${source_dir}/python/adbc_driver_manager/pyproject.toml" \
+            --allowlist "${source_dir}/python/adbc_driver_manager/stubtest_allowlist.txt" \
+            ${STUBTEST_OPTIONS} \
+            "${stub_modules[@]}"; then
             status=1
         fi
     fi

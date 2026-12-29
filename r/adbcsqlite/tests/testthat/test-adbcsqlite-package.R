@@ -149,6 +149,10 @@ test_that("write_adbc() supports mode replace/create_append", {
 
   db <- adbc_database_init(adbcsqlite())
   con <- adbc_connection_init(db)
+  on.exit({
+    adbcdrivermanager::adbc_connection_release(con)
+    adbcdrivermanager::adbc_database_release(db)
+  })
 
   df <- data.frame(x = as.double(1:10))
 
