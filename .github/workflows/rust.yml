@@ -245,6 +245,29 @@ jobs:
           # (https://github.com/rust-lang/cargo/issues/8311)
           cargo build --all-features --workspace
           cargo test --all-targets --all-features --workspace
+      - name: Build SQLite driver with ASan and UBSan
+        if: runner.os == 'Linux' && ! matrix.minimal-versions
+        run: |
+          CC=clang CXX=clang++ cmake -S c -B "$RUNNER_TEMP/build-sanitized" \
+            -DADBC_BUILD_STATIC=OFF \
+            -DADBC_BUILD_TESTS=OFF \
+            -DADBC_DRIVER_SQLITE=ON \
+            -DADBC_USE_ASAN=ON \
+            -DADBC_USE_UBSAN=ON \
+            -DADBC_SQLITE_COMPILE_DEFINES=-DADBC_SQLITE_WITH_NO_LOAD_EXTENSION \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/local-sanitized"
+          cmake --build "$RUNNER_TEMP/build-sanitized" --parallel 2 --target install
+      - name: Test SQLite with Rust ASan and UB checks
+        if: runner.os == 'Linux' && ! matrix.minimal-versions
+        working-directory: ci/rust-nightly
+        env:
+          # Export the sanitizer runtime symbols for the dynamically loaded driver.
+          RUSTFLAGS: "-Adead_code -Zsanitizer=address -Zub-checks=yes -Clink-arg=-Wl,--export-dynamic"
+          LD_LIBRARY_PATH: ${{ runner.temp }}/local-sanitized/lib
+        run: |
+          cargo test --locked --manifest-path ../../rust/Cargo.toml \
+            --target x86_64-unknown-linux-gnu -p adbc_driver_manager --test driver_manager_sqlite
       - name: Doctests
         env:
           RUST_BACKTRACE: "1"

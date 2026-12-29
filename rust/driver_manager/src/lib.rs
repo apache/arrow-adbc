@@ -290,19 +290,14 @@ impl ManagedDriver {
     }
 
     /// Initialize the given database using the loaded driver.
-    fn database_init(
-        &self,
-        mut database: adbc_ffi::FFI_AdbcDatabase,
-    ) -> Result<adbc_ffi::FFI_AdbcDatabase> {
+    fn database_init(&self, database: &mut adbc_ffi::FFI_AdbcDatabase) -> Result<()> {
         let driver = self.inner_ffi_driver();
 
         // DatabaseInit
         let mut error = adbc_ffi::FFI_AdbcError::with_driver(driver);
         let method = driver_method!(driver, DatabaseInit);
-        let status = unsafe { method(&mut database, &mut error) };
-        check_status(status, error)?;
-
-        Ok(database)
+        let status = unsafe { method(database, &mut error) };
+        check_status(status, error)
     }
 }
 
@@ -310,37 +305,31 @@ impl Driver for ManagedDriver {
     type DatabaseType = ManagedDatabase;
 
     fn new_database(&mut self) -> Result<Self::DatabaseType> {
-        // Construct a new database.
-        let database = self.database_new()?;
-        // Initialize the database.
-        let database = self.database_init(database)?;
-        let inner = Arc::new(ManagedDatabaseInner {
-            database: Mutex::new(database),
-            driver: self.inner.clone(),
-        });
-        Ok(Self::DatabaseType { inner })
+        self.new_database_with_opts([])
     }
 
     fn new_database_with_opts(
         &mut self,
         opts: impl IntoIterator<Item = (<Self::DatabaseType as Optionable>::Option, OptionValue)>,
     ) -> Result<Self::DatabaseType> {
-        // Construct a new database.
-        let mut database = self.database_new()?;
-        // Set the options.
-        {
-            let driver = self.inner_ffi_driver();
-            for (key, value) in opts {
-                set_option_database(driver, &mut database, self.inner.version, key, value)?;
-            }
-        }
-        // Initialize the database.
-        let database = self.database_init(database)?;
-        let inner = Arc::new(ManagedDatabaseInner {
-            database: Mutex::new(database),
+        let mut inner = ManagedDatabaseInner {
+            database: Mutex::new(self.database_new()?),
             driver: self.inner.clone(),
-        });
-        Ok(Self::DatabaseType { inner })
+        };
+        let database = inner.database.get_mut().map_err(|e| {
+            Error::with_message_and_status(
+                format!("[Driver Manager] database is poisoned: {e:?}"),
+                Status::Internal,
+            )
+        })?;
+        let driver = self.inner_ffi_driver();
+        for (key, value) in opts {
+            set_option_database(driver, database, self.inner.version, key, value)?;
+        }
+        self.database_init(database)?;
+        Ok(Self::DatabaseType {
+            inner: Arc::new(inner),
+        })
     }
 }
 
@@ -643,10 +632,7 @@ impl ManagedDatabase {
     }
 
     /// Initialize the given connection using the loaded driver.
-    fn connection_init(
-        &self,
-        mut connection: adbc_ffi::FFI_AdbcConnection,
-    ) -> Result<adbc_ffi::FFI_AdbcConnection> {
+    fn connection_init(&self, connection: &mut adbc_ffi::FFI_AdbcConnection) -> Result<()> {
         let driver = self.ffi_driver();
         let mut database = self.inner.database.lock().map_err(|e| {
             Error::with_message_and_status(
@@ -657,10 +643,8 @@ impl ManagedDatabase {
         // ConnectionInit
         let mut error = adbc_ffi::FFI_AdbcError::with_driver(driver);
         let method = driver_method!(driver, ConnectionInit);
-        let status = unsafe { method(&mut connection, &mut *database, &mut error) };
-        check_status(status, error)?;
-
-        Ok(connection)
+        let status = unsafe { method(connection, &mut *database, &mut error) };
+        check_status(status, error)
     }
 }
 
@@ -759,38 +743,23 @@ impl Database for ManagedDatabase {
     type ConnectionType = ManagedConnection;
 
     fn new_connection(&self) -> Result<Self::ConnectionType> {
-        // Construct a new connection.
-        let connection = self.connection_new()?;
-        // Initialize the connection.
-        let connection = self.connection_init(connection)?;
-        let inner = ManagedConnectionInner {
-            connection: NativeHandle::new(connection),
-            database: self.inner.clone(),
-        };
-        Ok(Self::ConnectionType {
-            inner: Arc::new(inner),
-        })
+        self.new_connection_with_opts([])
     }
 
     fn new_connection_with_opts(
         &self,
         opts: impl IntoIterator<Item = (<Self::ConnectionType as Optionable>::Option, OptionValue)>,
     ) -> Result<Self::ConnectionType> {
-        // Construct a new connection.
-        let mut connection = self.connection_new()?;
-        // Set the options.
-        {
-            let driver = self.ffi_driver();
-            for (key, value) in opts {
-                set_option_connection(driver, &mut connection, self.driver_version(), key, value)?;
-            }
-        }
-        // Initialize the connection.
-        let connection = self.connection_init(connection)?;
-        let inner = ManagedConnectionInner {
-            connection: NativeHandle::new(connection),
+        let mut inner = ManagedConnectionInner {
+            connection: NativeHandle::new(self.connection_new()?),
             database: self.inner.clone(),
         };
+        let connection = inner.connection.value.get_mut();
+        let driver = self.ffi_driver();
+        for (key, value) in opts {
+            set_option_connection(driver, connection, self.driver_version(), key, value)?;
+        }
+        self.connection_init(connection)?;
         Ok(Self::ConnectionType {
             inner: Arc::new(inner),
         })
