@@ -721,7 +721,8 @@ const struct AdbcError* AdbcErrorFromArrayStream(struct ArrowArrayStream* stream
 /// \see AdbcConnectionSetWarningHandler
 #define ADBC_INFO_FEATURE_WARNING_CALLBACK 252
 
-/// \brief Whether the driver can make callbacks through a credential handler (type: bool).
+/// \brief Whether the driver can make callbacks through a credential handler (type:
+///   bool).
 /// \since ADBC API revision 1.2.0
 /// \see AdbcConnectionSetCredentialHandler
 #define ADBC_INFO_FEATURE_CREDENTIAL_CALLBACK 253
@@ -834,6 +835,107 @@ const struct AdbcError* AdbcErrorFromArrayStream(struct ArrowArrayStream* stream
 ///
 /// \see AdbcConnectionGetObjects
 #define ADBC_CONSTRAINT_MATCH_PARTIAL 2
+
+/// @}
+
+/// \defgroup adbc-result-set-metadata ADBC Catalog Metadata Constants
+/// Constants for result set metadata.
+///
+/// Drivers can return additional information about result sets in the
+/// metadata of schema fields using the `XDBC:` prefix. Fields that are not
+/// supported, not relevant to the particular column, or for which the driver
+/// cannot determine the value, should be omitted. Vendor-specific metadata is
+/// also permissible, but should use the vendor name in uppercase as a prefix.
+///
+/// Depending on the driver, this metadata may be expensive to produce. It
+/// should only be included by default if it would not incur extra
+/// requests. Otherwise, follow the option ADBC_RESULT_SET_METADATA_MASK.
+///
+/// The native type name, conventionally, should be under the key
+/// `<VENDOR>:type`. The value should generally omit type parameters, and
+/// should be consistent with the value of the field `xdbc_type_name` present
+/// in AdbcConnectionGetObjects and metadata collections. Note that due to
+/// historical reasons, this is somewhat consistent; it should have been named
+/// `XDBC:column_type_name`.
+///
+/// \since ADBC API revision 1.2.0
+/// @{
+
+/// \brief Control what result set metadata is returned by default.
+///
+/// Affects AdbcStatementExecuteSchema, AdbcStatementExecuteSchemaMulti,
+/// AdbcConnectionGetTableSchema, AdbcStatementExecutePartitions,
+/// AdbcStatementExecuteMulti, AdbcStatementExecuteQuery.
+///
+/// Values:
+/// - `auto` - (default) return only fields that are inexpensive to compute.
+/// - `all` - return all fields, even if they are expensive to compute.
+/// - `none` - do not return any metadata.
+/// - (comma-separated list) - return only the given fields; ignore unknown fields.
+/// \since ADBC API revision 1.2.0
+#define ADBC_RESULT_SET_METADATA_MASK "adbc.result_set_metadata.mask"
+
+/// \brief The name of the catalog containing the table that produced this
+///   column (type: utf8).
+/// \since ADBC API revision 1.2.0
+#define ADBC_RESULT_SET_METADATA_CATALOG_NAME "XDBC:catalog_name"
+
+/// \brief The display size of the column (type: int32).
+/// \since ADBC API revision 1.2.0
+#define ADBC_RESULT_SET_METADATA_COLUMN_DISPLAY_SIZE "XDBC:column_display_size"
+
+/// \brief The label of the column (type: utf8).
+/// \since ADBC API revision 1.2.0
+#define ADBC_RESULT_SET_METADATA_COLUMN_LABEL "XDBC:column_label"
+
+/// \brief The name of the column (type: utf8).
+/// \since ADBC API revision 1.2.0
+#define ADBC_RESULT_SET_METADATA_COLUMN_NAME "XDBC:column_name"
+
+/// \brief The native type name of the column (type: utf8).
+///
+/// Should be consistent with `<VENDOR>:type` and `xdbc_type_name` values.
+/// \since ADBC API revision 1.2.0
+#define ADBC_RESULT_SET_METADATA_DATA_TYPE "XDBC:data_type"
+
+/// \brief The name of the schema containing the table that produced this
+///   column (type: utf8).
+/// \since ADBC API revision 1.2.0
+#define ADBC_RESULT_SET_METADATA_DB_SCHEMA_NAME "XDBC:db_schema_name"
+
+/// \brief Whether the column is auto-incrementing (type: bool).
+/// \since ADBC API revision 1.2.0
+#define ADBC_RESULT_SET_METADATA_IS_AUTO_INCREMENT "XDBC:is_auto_increment"
+
+/// \brief Whether the column is case-sensitive (type: bool).
+/// \since ADBC API revision 1.2.0
+#define ADBC_RESULT_SET_METADATA_IS_CASE_SENSITIVE "XDBC:is_case_sensitive"
+
+/// \brief Whether the column is nullable (type: int16).
+///
+/// Follows `xdbc_nullable`.
+/// \since ADBC API revision 1.2.0
+#define ADBC_RESULT_SET_METADATA_IS_NULLABLE "XDBC:is_nullable"
+
+/// \brief Whether the column can be used in a WHERE clause (type: bool).
+/// \since ADBC API revision 1.2.0
+#define ADBC_RESULT_SET_METADATA_IS_SEARCHABLE "XDBC:is_searchable"
+
+/// \brief The numeric precision of the column (type: int32).
+/// \since ADBC API revision 1.2.0
+#define ADBC_RESULT_SET_METADATA_PRECISION "XDBC:precision"
+
+/// \brief The numeric scale of the column (type: int32).
+/// \since ADBC API revision 1.2.0
+#define ADBC_RESULT_SET_METADATA_SCALE "XDBC:scale"
+
+/// \brief The XDBC SQL data type of the column (type: int16).
+/// \since ADBC API revision 1.2.0
+#define ADBC_RESULT_SET_METADATA_SQL_DATA_TYPE "XDBC:sql_data_type"
+
+/// \brief The name of the table containing the column (type: utf8).
+/// \since ADBC API revision 1.2.0
+#define ADBC_RESULT_SET_METADATA_TABLE_NAME "XDBC:table_name"
 
 /// @}
 
@@ -1455,17 +1557,17 @@ const struct AdbcError* AdbcErrorFromArrayStream(struct ArrowArrayStream* stream
 /// | column_name              | utf8 not null                |          |
 /// | ordinal_position         | int32                        | (1)      |
 /// | column_remarks           | utf8                         | (2)      |
-/// | xdbc_data_type           | int16                        | (3)      |
+/// | xdbc_data_type           | int16                        | (3) (4)  |
 /// | xdbc_type_name           | utf8                         | (3)      |
 /// | xdbc_column_size         | int32                        | (3)      |
 /// | xdbc_decimal_digits      | int16                        | (3)      |
 /// | xdbc_num_prec_radix      | int16                        | (3)      |
-/// | xdbc_nullable            | int16                        | (3)      |
+/// | xdbc_nullable            | int16                        | (3) (5)  |
 /// | xdbc_column_def          | utf8                         | (3)      |
-/// | xdbc_sql_data_type       | int16                        | (3)      |
-/// | xdbc_datetime_sub        | int16                        | (3)      |
+/// | xdbc_sql_data_type       | int16                        | (3) (4)  |
+/// | xdbc_datetime_sub        | int16                        | (3) (4)  |
 /// | xdbc_char_octet_length   | int32                        | (3)      |
-/// | xdbc_is_nullable         | utf8                         | (3)      |
+/// | xdbc_is_nullable         | utf8                         | (3) (6)  |
 /// | xdbc_scope_catalog       | utf8                         | (3)      |
 /// | xdbc_scope_schema        | utf8                         | (3)      |
 /// | xdbc_scope_table         | utf8                         | (3)      |
@@ -1478,6 +1580,10 @@ const struct AdbcError* AdbcErrorFromArrayStream(struct ArrowArrayStream* stream
 /// 3. Optional value.  Should be null if not supported by the driver.
 ///    xdbc_ values are meant to provide JDBC/ODBC-compatible metadata
 ///    in an agnostic manner.
+/// 4. `xdbc_data_type` is a vendor-specific code. `xdbc_sql_data_type` and
+///    `xdbc_datetime_sub` follow the XDBC enumerations in Arrow Flight SQL.
+/// 5. Follows the Nullable enumeration in Arrow Flight SQL.
+/// 6. "YES" or "NO" if the column is nullable or not; null if unknown.
 ///
 /// Supported filters:
 /// - ADBC_METADATA_FILTER_CATALOG
@@ -3137,7 +3243,8 @@ AdbcStatusCode AdbcConnectionGetStatisticNames(struct AdbcConnection* connection
 ///
 /// Drivers may annotate the result schema columns with the underlying
 /// system's name for the data type by adding field metadata. The name of the
-/// metadata key should be `<VENDOR>:type` (e.g. `POSTGRESQL:type`).
+/// metadata key should be `<VENDOR>:type` (e.g. `POSTGRESQL:type`). See \ref
+/// adbc-result-set-metadata for more information.
 ///
 /// \param[in] connection The database connection.
 /// \param[in] catalog The catalog (or nullptr if not applicable).
