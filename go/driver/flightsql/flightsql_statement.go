@@ -885,7 +885,9 @@ func (s *statement) ExecutePartitions(ctx context.Context) (*arrow.Schema, adbc.
 				break
 			}
 			// Back off before next poll
-			time.Sleep(backoff)
+			if err := waitForPoll(ctx, backoff); err != nil {
+				return nil, out, -1, err
+			}
 			backoff *= 2
 			if backoff > 5000*time.Millisecond {
 				backoff = 5000 * time.Millisecond
@@ -961,4 +963,13 @@ func (s *statement) ExecuteSchema(ctx context.Context) (schema *arrow.Schema, er
 		err = adbcFromFlightStatusWithDetails(err, header, trailer, "ExecuteSchema")
 	}
 	return
+}
+
+func waitForPoll(ctx context.Context, backoff time.Duration) error {
+	select {
+	case <-ctx.Done():
+		return checkContext(nil, ctx)
+	case <-time.After(backoff):
+		return nil
+	}
 }
