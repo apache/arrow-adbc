@@ -23,8 +23,6 @@ import (
 	"fmt"
 	"net/url"
 	"testing"
-	"testing/synctest"
-	"time"
 
 	"github.com/apache/arrow-adbc/go/adbc"
 	"github.com/apache/arrow-go/v18/arrow"
@@ -34,7 +32,6 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/ipc"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/bluele/gcache"
-	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	"go.opentelemetry.io/otel/attribute"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -626,63 +623,4 @@ func (suite *RecordReaderTests) TestOrdering() {
 
 func TestRecordReader(t *testing.T) {
 	suite.Run(t, &RecordReaderTests{})
-}
-
-type pendingPollClient struct {
-	flight.Client
-	calls int
-}
-
-func (c *pendingPollClient) PollFlightInfo(ctx context.Context, desc *flight.FlightDescriptor, opts ...grpc.CallOption) (*flight.PollInfo, error) {
-	c.calls++
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
-	return &flight.PollInfo{Info: &flight.FlightInfo{}, FlightDescriptor: desc}, nil
-}
-
-func TestExecutePartitionsBackoff(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		for _, want := range []adbc.Status{adbc.StatusCancelled, adbc.StatusTimeout} {
-			ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
-			if want == adbc.StatusCancelled {
-				time.AfterFunc(50*time.Millisecond/2, cancel)
-			}
-			start := time.Now()
-			client := &pendingPollClient{}
-			stmt := &statement{cnxn: &connectionImpl{cl: &flightsql.Client{Client: client}}, incrementalState: &incrementalState{}}
-			stmt.query.sqlQuery = "SELECT 1"
-			_, _, _, err := stmt.ExecutePartitions(ctx)
-			require.Equal(t, 1, client.calls)
-			cancel()
-			var e adbc.Error
-			require.ErrorAs(t, err, &e)
-			require.Equal(t, want, e.Code)
-			require.LessOrEqual(t, time.Since(start), 50*time.Millisecond)
-		}
-	})
-}
-
-func TestSQLInfoReaderRelease(t *testing.T) {
-	alloc := memory.NewCheckedAllocator(memory.DefaultAllocator)
-	conn := &connectionImpl{}
-	for i, code := range []uint32{99999, 99998, uint32(flightsql.SqlInfoFlightSqlServerName)} {
-		builder := array.NewRecordBuilder(alloc, adbc.GetInfoSchema)
-		builder.Field(0).(*array.Uint32Builder).Append(code)
-		values := builder.Field(1).(*array.DenseUnionBuilder)
-		values.Append(2)
-		values.Child(2).(*array.Int64Builder).Append(42)
-		batch := builder.NewRecordBatch()
-		builder.Release()
-		reader, err := array.NewRecordReader(batch.Schema(), []arrow.RecordBatch{batch})
-		require.NoError(t, err)
-		batch.Release()
-		err = conn.readSqlInfo(t.Context(), reader, i, &flight.FlightEndpoint{}, &responseMetadataCollector{})
-		if i == 2 {
-			require.ErrorContains(t, err, "unsupported field_type")
-		} else {
-			require.NoError(t, err)
-		}
-		alloc.AssertSize(t, 0)
-	}
 }

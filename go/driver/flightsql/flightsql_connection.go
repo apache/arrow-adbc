@@ -778,62 +778,58 @@ func (c *connectionImpl) PrepareDriverInfo(ctx context.Context, infoCodes []adbc
 			return adbcFromFlightStatusWithDetails(err, responseMetadata.snapshot(), nil, "GetInfo(DoGet): endpoint %d: %s", i, endpoint.Location)
 		}
 
-		if err = c.readSqlInfo(ctx, rdr, i, endpoint, responseMetadata); err != nil {
-			return err
-		}
-	}
-	return nil
-}
+		for rdr.Next() {
+			rec := rdr.RecordBatch()
+			field := rec.Column(0).(*array.Uint32)
+			info := rec.Column(1).(*array.DenseUnion)
 
-func (c *connectionImpl) readSqlInfo(ctx context.Context, rdr array.RecordReader, i int, endpoint *flight.FlightEndpoint, responseMetadata *responseMetadataCollector) (err error) {
-	defer rdr.Release()
-	driverInfo := c.DriverInfo
-	for rdr.Next() {
-		rec := rdr.RecordBatch()
-		field := rec.Column(0).(*array.Uint32)
-		info := rec.Column(1).(*array.DenseUnion)
+			var adbcInfoCode adbc.InfoCode
+			for i := 0; i < int(rec.NumRows()); i++ {
 
-		var adbcInfoCode adbc.InfoCode
-		for i := 0; i < int(rec.NumRows()); i++ {
+				var found bool
+				idx := int(info.ValueOffset(i))
+				flightSqlInfoCode := flightsql.SqlInfo(field.Value(i))
+				for infocode := range adbcToFlightSQLInfo {
+					if adbcToFlightSQLInfo[infocode] == flightSqlInfoCode {
+						adbcInfoCode = infocode
+						found = true
+						break
+					}
+				}
 
-			var found bool
-			idx := int(info.ValueOffset(i))
-			flightSqlInfoCode := flightsql.SqlInfo(field.Value(i))
-			for infocode := range adbcToFlightSQLInfo {
-				if adbcToFlightSQLInfo[infocode] == flightSqlInfoCode {
-					adbcInfoCode = infocode
-					found = true
-					break
+				// SqlInfo on the server that does not have an explicit mapping to ADBC is ignored
+				if !found {
+					continue
+				}
+
+				var v any
+				switch arr := info.Field(info.ChildID(i)).(type) {
+				case *array.String:
+					v = strings.Clone(arr.Value(idx))
+				case *array.Boolean:
+					v = arr.Value(idx)
+				default:
+					rdr.Release()
+					return adbc.Error{
+						Msg:  fmt.Sprintf("unsupported field_type %T for info_value", arr),
+						Code: adbc.StatusInvalidArgument,
+					}
+				}
+
+				if err = driverInfo.RegisterInfoCode(adbcInfoCode, v); err != nil {
+					rdr.Release()
+					return err
 				}
 			}
+		}
 
-			// SqlInfo on the server that does not have an explicit mapping to ADBC is ignored
-			if !found {
-				continue
-			}
-
-			var v any
-			switch arr := info.Field(info.ChildID(i)).(type) {
-			case *array.String:
-				v = strings.Clone(arr.Value(idx))
-			case *array.Boolean:
-				v = arr.Value(idx)
-			default:
-				return adbc.Error{
-					Msg:  fmt.Sprintf("unsupported field_type %T for info_value", arr),
-					Code: adbc.StatusInvalidArgument,
-				}
-			}
-
-			if err = driverInfo.RegisterInfoCode(adbcInfoCode, v); err != nil {
-				return err
-			}
+		err = checkContext(rdr.Err(), ctx)
+		rdr.Release()
+		if err != nil {
+			return adbcFromFlightStatusWithDetails(err, responseMetadata.snapshot(), nil, "GetInfo(DoGet): endpoint %d: %s", i, endpoint.Location)
 		}
 	}
 
-	if err = checkContext(rdr.Err(), ctx); err != nil {
-		return adbcFromFlightStatusWithDetails(err, responseMetadata.snapshot(), nil, "GetInfo(DoGet): endpoint %d: %s", i, endpoint.Location)
-	}
 	return nil
 }
 
