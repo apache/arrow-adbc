@@ -112,7 +112,7 @@ jobs:
           conda install -c conda-forge --file ci/conda_env_cpp.txt
 
       # Windows on ARM
-      - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c  # v2.34.0
+      - uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e  # v2.35.0
         if: runner.os == 'Windows' && runner.arch != 'X64'
         id: msys2
         with:
