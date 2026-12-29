@@ -950,10 +950,6 @@ func (c *connectionImpl) GetObjectsDbSchemas(ctx context.Context, depth adbc.Obj
 	}
 
 	if err := checkContext(rdr.Err(), ctx); err != nil {
-		if e, ok := err.(adbc.Error); ok {
-			e.Msg = "GetObjects(GetDBSchemas): " + e.Msg
-			return nil, e
-		}
 		return nil, adbcFromFlightStatusWithDetails(err, header, trailer, "GetObjects(GetDBSchemas)")
 	}
 	return

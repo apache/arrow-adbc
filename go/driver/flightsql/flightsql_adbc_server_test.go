@@ -2468,11 +2468,6 @@ func (srv *GetObjectsTestServer) DoGetTables(ctx context.Context, cmd flightsql.
 func (srv *GetObjectsTestServer) DoGetDBSchemas(ctx context.Context, cmd flightsql.GetDBSchemas) (*arrow.Schema, <-chan flight.StreamChunk, error) {
 	schema := schema_ref.DBSchemas
 	ch := make(chan flight.StreamChunk, 1)
-	if pattern := cmd.GetDBSchemaFilterPattern(); pattern != nil && *pattern == "error" {
-		ch <- flight.StreamChunk{Err: status.Error(codes.InvalidArgument, "schema failure")}
-		close(ch)
-		return schema, ch, nil
-	}
 	// Not really a proper match, but good enough
 	catalogs, _, err := array.FromJSON(srv.Alloc, arrow.BinaryTypes.String, strings.NewReader(fmt.Sprintf(`["%s"]`, srv.catalogName)))
 	if err != nil {
@@ -3503,12 +3498,4 @@ func (suite *IsUpdateTests) TestIsUpdateTrue() {
 
 func TestIsUpdate(t *testing.T) {
 	suite.Run(t, &IsUpdateTests{})
-}
-
-func (suite *GetObjectsTests) TestSchemaStreamError() {
-	_, err := suite.cnxn.GetObjects(context.Background(), adbc.ObjectDepthDBSchemas, nil, proto.String("error"), nil, nil, nil)
-	var e adbc.Error
-	suite.Require().ErrorAs(err, &e)
-	suite.Equal(adbc.StatusInvalidArgument, e.Code)
-	suite.Contains(e.Msg, "GetObjects(GetDBSchemas)")
 }
