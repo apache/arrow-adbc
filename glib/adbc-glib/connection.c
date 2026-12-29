@@ -346,6 +346,24 @@ gchar* gadbc_connection_get_current_catalog(GADBCConnection* connection, GError*
 }
 
 /**
+ * gadbc_connection_get_current_db_schema:
+ * @connection: A #GADBCConnection.
+ * @error: (nullable): Return location for a #GError or %NULL.
+ *
+ * Returns: (nullable):
+ *   The current DB schema or %NULL on error.
+ *
+ *   It should be freed with g_free() when no longer needed.
+ *
+ * Since: 1.14.0
+ */
+gchar* gadbc_connection_get_current_db_schema(GADBCConnection* connection,
+                                              GError** error) {
+  return gadbc_connection_get_option(connection, ADBC_CONNECTION_OPTION_CURRENT_DB_SCHEMA,
+                                     error);
+}
+
+/**
  * gadbc_connection_init:
  * @connection: A #GADBCConnection.
  * @database: A #GADBCDatabase.
