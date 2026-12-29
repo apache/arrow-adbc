@@ -52,7 +52,7 @@ workflows:
         - 'actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9'
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5'
-        - 'msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c'
+        - 'msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e'
     '.github/workflows/native-windows.yml':
         - 'actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9'
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
@@ -79,7 +79,7 @@ workflows:
         - 'actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0'
         - 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'
         - 'docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550'
-        - 'msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c'
+        - 'msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e'
         - 'ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973'
     '.github/workflows/r-basic.yml': []
     '.github/workflows/r-check.yml':
@@ -95,7 +95,7 @@ workflows:
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5'
         - 'conda-incubator/setup-miniconda@be893c923ea9cf1cf7cd510fbdde27c7e18cbdcb'
-        - 'msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c'
+        - 'msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e'
     '.github/workflows/verify.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0'
@@ -198,9 +198,9 @@ dependencies:
         commit: 'sha1-0b201ec74fa43914dc39ae48a89fd1d8cb592756'
         owner_id: 1256587
         repo_id: 212181767
-    'msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c':
-        ref: 'v2.34.0'
-        commit: 'sha1-3c51bf698df1e37b2261f53cb67797b97761185c'
+    'msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e':
+        ref: 'v2.35.0'
+        commit: 'sha1-44f5200f40cc9c28b5d3fdc83540783f92d61f5e'
         owner_id: 6759993
         repo_id: 213203501
     'quarto-dev/quarto-actions@8a96df13519ee81fd526f2dfca5962811136661b':
