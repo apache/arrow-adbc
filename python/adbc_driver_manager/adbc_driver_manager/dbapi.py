@@ -891,7 +891,6 @@ class Cursor(_Closeable):
     def _prepare_execute(self, operation, parameters=None) -> None:
         self._results = None
         if operation != self._last_query:
-            # If this fails, the statement may still have the previous query
             self._last_query = None
             if isinstance(operation, bytes):
                 # Serialized Substrait plan

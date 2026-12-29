@@ -472,7 +472,8 @@ def test_query_substrait(sqlite) -> None:
 def test_retry_failed_query(sqlite, query) -> None:
     with sqlite.cursor() as cur:
         cur.execute("SELECT 1")
-        # The second attempt must not run the previous query
+        # Regression test: we should not cache a query that failed to be set
+        # (which would accidentally let it pass if re-run)
         for _ in range(2):
             with pytest.raises((dbapi.NotSupportedError, UnicodeEncodeError)):
                 cur.execute(query)
