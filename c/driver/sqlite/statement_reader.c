@@ -425,14 +425,26 @@ AdbcStatusCode InternalAdbcSqliteBinderBindNext(struct AdbcSqliteBinder* binder,
         case NANOARROW_TYPE_DICTIONARY: {
           int64_t value_index =
               ArrowArrayViewGetIntUnsafe(binder->batch.children[col], binder->next_row);
-          if (ArrowArrayViewIsNull(binder->batch.children[col]->dictionary,
-                                   value_index)) {
+          const struct ArrowArrayView* dictionary =
+              binder->batch.children[col]->dictionary;
+          if (ArrowArrayViewIsNull(dictionary, value_index)) {
             status = sqlite3_bind_null(stmt, bind_index);
           } else {
-            struct ArrowBufferView value = ArrowArrayViewGetBytesUnsafe(
-                binder->batch.children[col]->dictionary, value_index);
-            status = sqlite3_bind_text(stmt, bind_index, value.data.as_char,
-                                       (int)value.size_bytes, SQLITE_STATIC);
+            struct ArrowBufferView value =
+                ArrowArrayViewGetBytesUnsafe(dictionary, value_index);
+            switch (dictionary->storage_type) {
+              case NANOARROW_TYPE_BINARY:
+              case NANOARROW_TYPE_LARGE_BINARY:
+              case NANOARROW_TYPE_FIXED_SIZE_BINARY:
+              case NANOARROW_TYPE_BINARY_VIEW:
+                status = sqlite3_bind_blob(stmt, bind_index, value.data.as_char,
+                                           (int)value.size_bytes, SQLITE_STATIC);
+                break;
+              default:
+                status = sqlite3_bind_text(stmt, bind_index, value.data.as_char,
+                                           (int)value.size_bytes, SQLITE_STATIC);
+                break;
+            }
           }
           break;
         }
