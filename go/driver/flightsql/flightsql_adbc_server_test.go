@@ -2089,14 +2089,18 @@ func (server *MultiTableTestServer) DoGetTables(ctx context.Context, cmd flights
 	case "second":
 		add("cat", "db", "later", "last")
 		send()
-	case "t_%":
+	case "batch":
 		send()
+		add("cat", "db", "other", "first")
+		send()
+		add("cat", "db", "batch", "last")
+		send()
+	case "t_%":
 		add("cat", "s_%", "t1x", "wrong_table")
 		add("cat", "s1x", "t_%", "wrong_schema")
 		add("other", "s_%", "t_%", "wrong_catalog")
 		add("", "s_%", "t_%", "null_catalog")
 		add("cat", "", "t_%", "null_schema")
-		send()
 		add("cat", "s_%", "t_%", "exact")
 		send()
 	default:
@@ -2124,20 +2128,43 @@ func (suite *MultiTableTests) TestGetTableSchema() {
 	suite.Equal(expectedSchema, actualSchema)
 }
 
-func (suite *MultiTableTests) TestTableLookup() {
-	ctx := context.Background()
-	schema, err := suite.cnxn.GetTableSchema(ctx, proto.String("cat"), proto.String("s_%"), "t_%")
+func (suite *MultiTableTests) TestGetTableSchemaExactMatch() {
+	schema, err := suite.cnxn.GetTableSchema(context.Background(), proto.String("cat"), proto.String("s_%"), "t_%")
 	suite.Require().NoError(err)
 	suite.Equal("exact", schema.Field(0).Name)
-	schema, err = suite.cnxn.GetTableSchema(ctx, nil, nil, "later")
+}
+
+func (suite *MultiTableTests) TestGetTableSchemaLaterBatch() {
+	schema, err := suite.cnxn.GetTableSchema(context.Background(), nil, nil, "batch")
 	suite.Require().NoError(err)
 	suite.Equal("last", schema.Field(0).Name)
-	for table, want := range map[string]adbc.Status{"none": adbc.StatusNotFound, "missing": adbc.StatusNotFound, "error": adbc.StatusIO} {
-		_, err := suite.cnxn.GetTableSchema(ctx, nil, nil, table)
-		var e adbc.Error
-		suite.Require().ErrorAs(err, &e)
-		suite.Equal(want, e.Code, table)
-	}
+}
+
+func (suite *MultiTableTests) TestGetTableSchemaLaterEndpoint() {
+	schema, err := suite.cnxn.GetTableSchema(context.Background(), nil, nil, "later")
+	suite.Require().NoError(err)
+	suite.Equal("last", schema.Field(0).Name)
+}
+
+func (suite *MultiTableTests) TestGetTableSchemaNoEndpoints() {
+	_, err := suite.cnxn.GetTableSchema(context.Background(), nil, nil, "none")
+	var e adbc.Error
+	suite.Require().ErrorAs(err, &e)
+	suite.Equal(adbc.StatusNotFound, e.Code)
+}
+
+func (suite *MultiTableTests) TestGetTableSchemaNotFound() {
+	_, err := suite.cnxn.GetTableSchema(context.Background(), nil, nil, "missing")
+	var e adbc.Error
+	suite.Require().ErrorAs(err, &e)
+	suite.Equal(adbc.StatusNotFound, e.Code)
+}
+
+func (suite *MultiTableTests) TestGetTableSchemaStreamError() {
+	_, err := suite.cnxn.GetTableSchema(context.Background(), nil, nil, "error")
+	var e adbc.Error
+	suite.Require().ErrorAs(err, &e)
+	suite.Equal(adbc.StatusIO, e.Code)
 }
 
 // ---- Session Option Tests --------------------
