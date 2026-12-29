@@ -94,14 +94,14 @@ if typing.TYPE_CHECKING:
     class _ArrowArrayExportable(typing.Protocol):
         def __arrow_c_array__(
             self,
-            requested_schema: Optional[CapsuleType] = None,
-        ): ...
+            requested_schema: Optional[object] = None,
+        ) -> Tuple[object, object]: ...
 
     class _ArrowStreamExportable(typing.Protocol):
         def __arrow_c_stream__(
             self,
-            requested_schema: Optional[CapsuleType] = None,
-        ): ...
+            requested_schema: Optional[object] = None,
+        ) -> object: ...
 
 # ----------------------------------------------------------
 # Globals
