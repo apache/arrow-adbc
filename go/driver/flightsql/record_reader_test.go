@@ -628,20 +628,37 @@ func TestRecordReader(t *testing.T) {
 	suite.Run(t, &RecordReaderTests{})
 }
 
-func TestWaitForPoll(t *testing.T) {
+type pendingPollClient struct {
+	flight.Client
+	calls int
+}
+
+func (c *pendingPollClient) PollFlightInfo(ctx context.Context, desc *flight.FlightDescriptor, opts ...grpc.CallOption) (*flight.PollInfo, error) {
+	c.calls++
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return &flight.PollInfo{Info: &flight.FlightInfo{}, FlightDescriptor: desc}, nil
+}
+
+func TestExecutePartitionsBackoff(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		for _, want := range []adbc.Status{adbc.StatusCancelled, adbc.StatusTimeout} {
-			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 			if want == adbc.StatusCancelled {
-				time.AfterFunc(time.Second/2, cancel)
+				time.AfterFunc(50*time.Millisecond/2, cancel)
 			}
 			start := time.Now()
-			err := waitForPoll(ctx, 5*time.Second)
+			client := &pendingPollClient{}
+			stmt := &statement{cnxn: &connectionImpl{cl: &flightsql.Client{Client: client}}, incrementalState: &incrementalState{}}
+			stmt.query.sqlQuery = "SELECT 1"
+			_, _, _, err := stmt.ExecutePartitions(ctx)
+			require.Equal(t, 1, client.calls)
 			cancel()
 			var e adbc.Error
 			require.ErrorAs(t, err, &e)
 			require.Equal(t, want, e.Code)
-			require.LessOrEqual(t, time.Since(start), time.Second)
+			require.LessOrEqual(t, time.Since(start), 50*time.Millisecond)
 		}
 	})
 }
