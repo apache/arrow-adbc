@@ -18,14 +18,14 @@
 // Tests of cancellation through the driver manager, focusing on making sure
 // cancellation is truly concurrent.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::{c_int, c_void};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use adbc_core::error::{AdbcStatusCode, Result, Status};
+use adbc_core::error::{AdbcStatusCode, Error, Result, Status};
 use adbc_core::options::AdbcVersion;
 use adbc_core::{CancelHandle, Connection, Database, Driver, Statement};
 use adbc_driver_manager::{ManagedConnection, ManagedDriver, ManagedStatement};
@@ -34,6 +34,8 @@ use adbc_ffi::{
     FFI_AdbcStatement,
 };
 use arrow_array::ffi_stream::FFI_ArrowArrayStream;
+use arrow_array::{RecordBatch, RecordBatchReader};
+use arrow_schema::{ArrowError, Schema, SchemaRef};
 
 mod common;
 
@@ -58,6 +60,12 @@ struct DriverObjectState {
     release_cancel: AtomicFlag,
     // status to return from the cancel callback
     cancel_status: AtomicU8,
+    // status to return from release callbacks
+    release_status: AtomicU8,
+    // return a tracking stream from StatementExecuteQuery
+    stream_on_execute: AtomicBool,
+    // order in which streams and native handles are released
+    release_events: Mutex<Vec<&'static str>>,
     // whether the operation or cancel timed out waiting for the other to release
     timed_out: AtomicBool,
     statement_releases: AtomicUsize,
@@ -74,6 +82,9 @@ impl DriverObjectState {
             release_operation: AtomicFlag::new(false),
             release_cancel: AtomicFlag::new(true),
             cancel_status: AtomicU8::new(Status::Ok.into()),
+            release_status: AtomicU8::new(Status::Ok.into()),
+            stream_on_execute: AtomicBool::new(false),
+            release_events: Mutex::new(Vec::new()),
             timed_out: AtomicBool::new(false),
             statement_releases: AtomicUsize::new(0),
             connection_releases: AtomicUsize::new(0),
@@ -112,6 +123,10 @@ impl DriverObjectState {
         ]
     }
 
+    fn release_events(&self) -> Vec<&'static str> {
+        self.release_events.lock().unwrap().clone()
+    }
+
     // SAFETY: Each private_data is a Box<Arc<State>> initialized below. Callbacks
     // clone the Arc before blocking and never borrow the mutable FFI handle itself.
     unsafe fn from_raw(data: *mut c_void) -> Arc<Self> {
@@ -130,6 +145,26 @@ fn wait_for(condition: impl Fn() -> bool, timeout: Duration) -> bool {
 thread_local! {
     // We need a way to pass state to the driver impl, so use a thread local.
     static INITIAL_STATE: RefCell<Option<Arc<DriverObjectState>>> = const { RefCell::new(None) };
+    static STATEMENT_RELEASE_ATTEMPTS: Cell<usize> = const { Cell::new(0) };
+    static CONNECTION_RELEASE_ATTEMPTS: Cell<usize> = const { Cell::new(0) };
+    static DATABASE_RELEASE_ATTEMPTS: Cell<usize> = const { Cell::new(0) };
+    static DRIVER_RELEASE_ATTEMPTS: Cell<usize> = const { Cell::new(0) };
+}
+
+fn release_attempts() -> [usize; 4] {
+    [
+        STATEMENT_RELEASE_ATTEMPTS.with(Cell::get),
+        CONNECTION_RELEASE_ATTEMPTS.with(Cell::get),
+        DATABASE_RELEASE_ATTEMPTS.with(Cell::get),
+        DRIVER_RELEASE_ATTEMPTS.with(Cell::get),
+    ]
+}
+
+fn reset_release_attempts() {
+    STATEMENT_RELEASE_ATTEMPTS.with(|attempts| attempts.set(0));
+    CONNECTION_RELEASE_ATTEMPTS.with(|attempts| attempts.set(0));
+    DATABASE_RELEASE_ATTEMPTS.with(|attempts| attempts.set(0));
+    DRIVER_RELEASE_ATTEMPTS.with(|attempts| attempts.set(0));
 }
 
 // ------------------------------------------------------------
@@ -137,25 +172,58 @@ thread_local! {
 // ------------------------------------------------------------
 
 macro_rules! release_callback {
-    ($name:ident, $ty:ty, $counter:ident) => {
-        unsafe extern "C" fn $name(handle: *mut $ty, _: *mut FFI_AdbcError) -> AdbcStatusCode {
+    ($name:ident, $ty:ty, $counter:ident, $attempts:ident, $event:literal) => {
+        unsafe extern "C" fn $name(handle: *mut $ty, error: *mut FFI_AdbcError) -> AdbcStatusCode {
             unsafe {
+                $attempts.with(|attempts| attempts.set(attempts.get() + 1));
                 if (*handle).private_data.is_null() {
                     return Status::InvalidState.into();
                 }
                 let state = Box::from_raw((*handle).private_data.cast::<Arc<DriverObjectState>>());
                 state.$counter.fetch_add(1, SeqCst);
+                state.release_events.lock().unwrap().push($event);
                 (*handle).private_data = std::ptr::null_mut();
+                let status = state.release_status.load(SeqCst);
+                if status != Status::Ok.into() {
+                    adbc_ffi::export_error(
+                        error,
+                        Error::with_message_and_status("release failed", Status::IO),
+                    );
+                }
+                status
             }
-            Status::Ok.into()
         }
     };
 }
 
-release_callback!(driver_release, FFI_AdbcDriver, driver_releases);
-release_callback!(database_release, FFI_AdbcDatabase, database_releases);
-release_callback!(connection_release, FFI_AdbcConnection, connection_releases);
-release_callback!(statement_release, FFI_AdbcStatement, statement_releases);
+release_callback!(
+    driver_release,
+    FFI_AdbcDriver,
+    driver_releases,
+    DRIVER_RELEASE_ATTEMPTS,
+    "driver"
+);
+release_callback!(
+    database_release,
+    FFI_AdbcDatabase,
+    database_releases,
+    DATABASE_RELEASE_ATTEMPTS,
+    "database"
+);
+release_callback!(
+    connection_release,
+    FFI_AdbcConnection,
+    connection_releases,
+    CONNECTION_RELEASE_ATTEMPTS,
+    "connection"
+);
+release_callback!(
+    statement_release,
+    FFI_AdbcStatement,
+    statement_releases,
+    STATEMENT_RELEASE_ATTEMPTS,
+    "statement"
+);
 
 unsafe extern "C" fn database_new(
     database: *mut FFI_AdbcDatabase,
@@ -217,13 +285,50 @@ unsafe extern "C" fn commit(
     unsafe { DriverObjectState::from_raw((*connection).private_data).operate() }
 }
 
+struct ReleaseTrackingReader {
+    state: Arc<DriverObjectState>,
+    schema: SchemaRef,
+}
+
+impl Iterator for ReleaseTrackingReader {
+    type Item = std::result::Result<RecordBatch, ArrowError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        None
+    }
+}
+
+impl RecordBatchReader for ReleaseTrackingReader {
+    fn schema(&self) -> SchemaRef {
+        self.schema.clone()
+    }
+}
+
+impl Drop for ReleaseTrackingReader {
+    fn drop(&mut self) {
+        self.state.release_events.lock().unwrap().push("stream");
+    }
+}
+
 unsafe extern "C" fn execute(
     statement: *mut FFI_AdbcStatement,
-    _: *mut FFI_ArrowArrayStream,
+    out: *mut FFI_ArrowArrayStream,
     _: *mut i64,
     _: *mut FFI_AdbcError,
 ) -> AdbcStatusCode {
-    unsafe { DriverObjectState::from_raw((*statement).private_data).operate() }
+    let state = unsafe { DriverObjectState::from_raw((*statement).private_data) };
+    if state.stream_on_execute.load(SeqCst) {
+        let reader = ReleaseTrackingReader {
+            state,
+            schema: Arc::new(Schema::empty()),
+        };
+        unsafe {
+            std::ptr::write_unaligned(out, FFI_ArrowArrayStream::new(Box::new(reader)));
+        }
+        Status::Ok.into()
+    } else {
+        state.operate()
+    }
 }
 
 unsafe extern "C" fn connection_cancel(
@@ -306,6 +411,13 @@ impl Object {
             Self::Statement(statement) => statement.execute().map(|_| ()),
         }
     }
+
+    fn release(self) -> Result<()> {
+        match self {
+            Self::Connection(connection) => connection.release(),
+            Self::Statement(statement) => statement.release(),
+        }
+    }
 }
 
 fn setup<const CANCEL: bool>(
@@ -386,6 +498,72 @@ fn cancellation_keeps_native_handles_alive() -> TestResult {
         expired.try_cancel()?;
         assert_eq!(state.cancellations.load(SeqCst), 1);
     }
+    Ok(())
+}
+
+#[test]
+fn explicit_release_requires_unique_ownership() -> TestResult {
+    for kind in OBJECT_KINDS {
+        reset_release_attempts();
+        let (state, object) = setup::<false>(kind, AdbcVersion::V110)?;
+        let clone = object.clone();
+
+        let error = object.release().unwrap_err();
+        assert_eq!(error.status, Status::InvalidState);
+        assert_eq!(state.releases(), [0; 4]);
+        assert_eq!(release_attempts(), [0; 4]);
+
+        drop(clone);
+        let expected = match kind {
+            ObjectKind::Connection => [0, 1, 1, 1],
+            ObjectKind::Statement => [1, 1, 1, 1],
+        };
+        assert_eq!(state.releases(), expected);
+        assert_eq!(release_attempts(), expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn explicit_release_propagates_driver_errors() -> TestResult {
+    for kind in OBJECT_KINDS {
+        reset_release_attempts();
+        let (state, object) = setup::<false>(kind, AdbcVersion::V110)?;
+        state.release_status.store(Status::IO.into(), SeqCst);
+
+        let error = object.release().unwrap_err();
+        assert_eq!(error.status, Status::IO);
+        assert_eq!(error.message, "release failed");
+
+        let expected = match kind {
+            ObjectKind::Connection => [0, 1, 1, 1],
+            ObjectKind::Statement => [1, 1, 1, 1],
+        };
+        assert_eq!(state.releases(), expected);
+        assert_eq!(release_attempts(), expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn reader_drops_stream_before_statement() -> TestResult {
+    reset_release_attempts();
+    let (state, object) = setup::<false>(ObjectKind::Statement, AdbcVersion::V110)?;
+    state.stream_on_execute.store(true, SeqCst);
+    let Object::Statement(mut statement) = object else {
+        unreachable!()
+    };
+    let reader = statement.execute()?;
+
+    drop(statement);
+    assert!(state.release_events().is_empty());
+
+    drop(reader);
+    assert_eq!(
+        state.release_events(),
+        ["stream", "statement", "connection", "database", "driver"]
+    );
+    assert_eq!(release_attempts(), [1; 4]);
     Ok(())
 }
 
