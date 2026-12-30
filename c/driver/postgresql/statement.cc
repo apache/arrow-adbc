@@ -742,6 +742,29 @@ AdbcStatusCode PostgresStatement::ExecuteIngest(struct ArrowArrayStream* stream,
     current_schema = (*it)[0].data;
   }
 
+  // Keep DROP/CREATE and COPY atomic without committing a caller's transaction.
+  PGconn* conn = connection_->conn();
+  if (ingest_.mode == IngestMode::kAppend || !connection_->autocommit() ||
+      PQtransactionStatus(conn) != PQTRANS_IDLE) {
+    return ExecuteIngestImpl(current_schema, rows_affected, error);
+  }
+
+  PqResultHelper begin(conn, "BEGIN");
+  RAISE_STATUS(error, begin.Execute());
+  AdbcStatusCode status = ExecuteIngestImpl(current_schema, rows_affected, error);
+  if (status != ADBC_STATUS_OK) {
+    // Preserve the original error if rollback also fails.
+    PQclear(PQexec(conn, "ROLLBACK"));
+    return status;
+  }
+  PqResultHelper commit(conn, "COMMIT");
+  RAISE_STATUS(error, commit.Execute());
+  return ADBC_STATUS_OK;
+}
+
+AdbcStatusCode PostgresStatement::ExecuteIngestImpl(const std::string& current_schema,
+                                                    int64_t* rows_affected,
+                                                    struct AdbcError* error) {
   BindStream bind_stream;
   bind_stream.SetBind(&bind_);
   std::memset(&bind_, 0, sizeof(bind_));

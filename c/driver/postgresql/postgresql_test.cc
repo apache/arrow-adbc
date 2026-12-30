@@ -1982,6 +1982,12 @@ TEST_F(PostgresStatementTest, SqlIngestJsonInvalid) {
   ASSERT_THAT(AdbcStatementExecuteQuery(&statement, nullptr, nullptr, &error),
               IsOkStatus(&error));
 
+  ASSERT_THAT(AdbcStatementSetSqlQuery(
+                  &statement, "CREATE TABLE jsontable AS SELECT 42 AS original", &error),
+              IsOkStatus(&error));
+  ASSERT_THAT(AdbcStatementExecuteQuery(&statement, nullptr, nullptr, &error),
+              IsOkStatus(&error));
+
   adbc_validation::Handle<struct ArrowSchema> schema;
   adbc_validation::Handle<struct ArrowArray> batch;
 
@@ -2011,13 +2017,27 @@ TEST_F(PostgresStatementTest, SqlIngestJsonInvalid) {
                                      "jsontable", &error),
               IsOkStatus(&error));
   ASSERT_THAT(AdbcStatementSetOption(&statement, ADBC_INGEST_OPTION_MODE,
-                                     ADBC_INGEST_OPTION_MODE_CREATE, &error),
+                                     ADBC_INGEST_OPTION_MODE_REPLACE, &error),
               IsOkStatus(&error));
   ASSERT_THAT(AdbcStatementBind(&statement, &batch.value, &schema.value, &error),
               IsOkStatus(&error));
   ASSERT_THAT(AdbcStatementExecuteQuery(&statement, nullptr, nullptr, &error),
               IsStatus(ADBC_STATUS_INVALID_DATA, &error));
   ASSERT_THAT(error.message, ::testing::HasSubstr("invalid input syntax for type json"));
+
+  // A failed COPY must roll back the replacement, including the DROP TABLE.
+  ASSERT_THAT(
+      AdbcStatementSetSqlQuery(&statement, "SELECT original FROM jsontable", &error),
+      IsOkStatus(&error));
+  adbc_validation::StreamReader reader;
+  ASSERT_THAT(AdbcStatementExecuteQuery(&statement, &reader.stream.value,
+                                        &reader.rows_affected, &error),
+              IsOkStatus(&error));
+  ASSERT_NO_FATAL_FAILURE(reader.GetSchema());
+  ASSERT_NO_FATAL_FAILURE(reader.Next());
+  ASSERT_NE(nullptr, reader.array->release);
+  ASSERT_NO_FATAL_FAILURE(
+      adbc_validation::CompareArray<int32_t>(reader.array_view->children[0], {42}));
 }
 
 TEST_F(PostgresStatementTest, SqlIngestJsonb) {

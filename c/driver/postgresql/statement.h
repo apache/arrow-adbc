@@ -151,6 +151,8 @@ class PostgresStatement {
       struct AdbcError* error);
   AdbcStatusCode ExecuteIngest(struct ArrowArrayStream* stream, int64_t* rows_affected,
                                struct AdbcError* error);
+  AdbcStatusCode ExecuteIngestImpl(const std::string& current_schema,
+                                   int64_t* rows_affected, struct AdbcError* error);
   AdbcStatusCode ExecuteBind(struct ArrowArrayStream* stream, int64_t* rows_affected,
                              struct AdbcError* error);
 
