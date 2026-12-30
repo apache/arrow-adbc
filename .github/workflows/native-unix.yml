@@ -260,6 +260,7 @@ jobs:
         run: |
           meson setup \
             -Dauto_features=enabled \
+            -Dnanoarrow:tests=disabled \
             c c/build
           meson compile -C c/build
       - name: Test
@@ -271,6 +272,7 @@ jobs:
           meson setup \
             -Db_sanitize=address,undefined \
             -Dauto_features=enabled \
+            -Dnanoarrow:tests=disabled \
             -Dflightsql=disabled \
             c c/build
           meson compile -C c/build
