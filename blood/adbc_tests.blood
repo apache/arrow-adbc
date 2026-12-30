@@ -1,0 +1,281 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+namespace adbc
+
+priv fn open_sqlite(mut db: Database, mut conn: Connection, mut err: Error) needs { Manager, std.test.Asserts } {
+    assert Manager.database_new(mut db, mut err) == OK
+    assert Manager.database_set_option(mut db, c"driver", c"adbc_driver_sqlite", mut err) == OK
+    assert Manager.database_init(mut db, mut err) == OK
+    assert Manager.connection_new(mut conn, mut err) == OK
+    assert Manager.connection_init(mut conn, mut db, mut err) == OK
+}
+
+test "SQLite query returns an owned Arrow batch" {
+    provide { Manager } {
+        let db = Database.empty()
+        let conn = Connection.empty()
+        let stmt = Statement.empty()
+        let err = Error.empty()
+        let stream = Stream.empty()
+        let schema = Schema.empty()
+        let batch = Array.empty()
+        let rows: i64 = 0
+        open_sqlite(mut db, mut conn, mut err)
+        assert Manager.statement_new(mut conn, mut stmt, mut err) == OK
+        assert Manager.statement_set_sql_query(mut stmt, c"SELECT 42 AS id, 'hello' AS label UNION ALL SELECT 7, NULL", mut err) == OK
+        assert Manager.statement_prepare(mut stmt, mut err) == OK
+        assert Manager.statement_execute_query(mut stmt, mut stream, mut rows, mut err) == OK
+        assert Manager.get_schema(mut stream, mut schema) == 0
+        assert Manager.get_next(mut stream, mut batch) == 0
+        assert !batch.is_end()
+        let result = import_batch(schema, batch)?
+        Manager.release_array(mut batch)
+        assert Manager.get_next(mut stream, mut batch) == 0
+        assert batch.is_end()
+        Manager.release_schema(mut schema)
+        Manager.release_stream(mut stream)
+        assert Manager.statement_release(mut stmt, mut err) == OK
+        assert Manager.connection_release(mut conn, mut err) == OK
+        assert Manager.database_release(mut db, mut err) == OK
+        Manager.release_error(mut err)
+        assert result.num_rows() == 2
+        let .Some(.Primitive(ids)) = result.column_by_name("id") else { fail arrow.Error.InvalidBatch }
+        assert ids.i64_at(0) == 42
+        assert ids.i64_at(1) == 7
+        let .Some(.Binary(labels)) = result.column_by_name("label") else { fail arrow.Error.InvalidBatch }
+        assert labels.get_str(0)? == .Some("hello")
+        assert labels.get_str(1)? is .None
+    }
+}
+
+test "missing driver reports an error that can be released" {
+    provide { Manager } {
+        let db = Database.empty()
+        let err = Error.empty()
+        assert Manager.database_new(mut db, mut err) == OK
+        assert Manager.database_init(mut db, mut err) != OK
+        let msg = std.Vec.zeroed_u8(512)
+        assert Manager.error_message(err, mut msg.slice_mut(0, 512)) > 0
+        Manager.release_error(mut err)
+        assert Manager.database_release(mut db, mut err) == OK
+        Manager.release_error(mut err)
+    }
+}
+
+test "SQLite transactions, updates and streaming" {
+    provide { Manager } {
+        let db = Database.empty()
+        let conn = Connection.empty()
+        let stmt = Statement.empty()
+        let err = Error.empty()
+        let stream = Stream.empty()
+        let rows: i64 = 0
+        open_sqlite(mut db, mut conn, mut err)
+        assert Manager.connection_set_option(mut conn, c"adbc.connection.autocommit", c"false", mut err) == OK
+        assert Manager.statement_new(mut conn, mut stmt, mut err) == OK
+        assert Manager.statement_set_sql_query(mut stmt, c"CREATE TABLE t (x REAL)", mut err) == OK
+        assert Manager.execute_update(mut stmt, mut rows, mut err) == OK
+        assert Manager.connection_commit(mut conn, mut err) == OK
+        assert Manager.statement_set_sql_query(mut stmt, c"INSERT INTO t VALUES (?)", mut err) == OK
+        assert Manager.statement_prepare(mut stmt, mut err) == OK
+        let params = arrow.RecordBatch.new(
+            arrow.Schema.new([arrow.Field.new("x", .Float64, true)]),
+            [arrow.Array.from_f64_options([.Some(7.0), .Some(2.5), .None])],
+        )?.into_slice(1, 2)?
+        assert stmt.bind_batch(params, mut err)? == OK
+        assert Manager.execute_update(mut stmt, mut rows, mut err) == OK
+        assert rows == 2
+        let schema = Schema.empty()
+        assert Manager.connection_get_table_schema(mut conn, .None, .None, c"t", mut schema, mut err) == OK
+        assert schema.num_fields() == 1
+        assert schema.field_name(0)? == "x"
+        Manager.release_schema(mut schema)
+        assert Manager.statement_set_sql_query(mut stmt, c"SELECT x FROM t ORDER BY rowid", mut err) == OK
+        assert Manager.statement_execute_query(mut stmt, mut stream, mut rows, mut err) == OK
+        let .Some(inserted) = stream.next()? else { fail arrow.Error.InvalidBatch }
+        Manager.release_stream(mut stream)
+        let .Some(.Primitive(values)) = inserted.column_by_name("x") else { fail arrow.Error.InvalidBatch }
+        assert values.len() == 2
+        assert values.f64_at(0) == 2.5
+        assert !values.is_valid(1)
+        assert Manager.connection_rollback(mut conn, mut err) == OK
+        assert Manager.statement_set_sql_query(mut stmt, c"SELECT count(*) AS n, 1.5 AS x FROM t", mut err) == OK
+        assert Manager.statement_execute_query(mut stmt, mut stream, mut rows, mut err) == OK
+        let .Some(result) = stream.next()? else { fail arrow.Error.InvalidBatch }
+        assert stream.next()? is .None
+        Manager.release_stream(mut stream)
+        let .Some(.Primitive(n)) = result.column_by_name("n") else { fail arrow.Error.InvalidBatch }
+        assert n.i64_at(0) == 0
+        let .Some(.Primitive(x)) = result.column_by_name("x") else { fail arrow.Error.InvalidBatch }
+        assert x.f64_at(0) == 1.5
+        assert Manager.statement_release(mut stmt, mut err) == OK
+        let .Primitive(original) = params.column(0) else { fail arrow.Error.InvalidBatch }
+        assert original.f64_at(0) == 2.5
+        assert !original.is_valid(1)
+        assert Manager.connection_release(mut conn, mut err) == OK
+        assert Manager.database_release(mut db, mut err) == OK
+        Manager.release_error(mut err)
+    }
+}
+
+test "database option types and capacity on retry" {
+    provide { Manager } {
+        let db = Database.empty()
+        let err = Error.empty()
+        assert Manager.database_new(mut db, mut err) == OK
+        assert Manager.database_set_option(mut db, c"text", c"abc", mut err) == OK
+        assert Manager.database_set_option_bytes(mut db, c"bytes", [1, 0, 2], mut err) == OK
+        assert Manager.database_set_option_int(mut db, c"int", -42, mut err) == OK
+        assert Manager.database_set_option_double(mut db, c"double", 0.25, mut err) == OK
+        let integer: i64 = 0
+        let number: f64 = 0.0
+        assert Manager.database_get_option_int(mut db, c"int", mut integer, mut err) == OK
+        assert integer == -42
+        assert Manager.database_get_option_double(mut db, c"double", mut number, mut err) == OK
+        assert number == 0.25
+        let length: u64 = 999
+        for capacity in 0..5 {
+            let dst: Vec<u8> = [99, 99, 99, 99, 99]
+            assert Manager.database_get_option(mut db, c"text", mut dst.slice_mut(0, capacity), mut length, mut err) == OK
+            assert length == 4
+            if capacity < 4 { assert dst[0] == 99 } else { assert dst == [97, 98, 99, 0, 99] }
+            let raw: Vec<u8> = [99, 99, 99, 99]
+            assert Manager.database_get_option_bytes(mut db, c"bytes", mut raw.slice_mut(0, capacity), mut length, mut err) == OK
+            assert length == 3
+            if capacity < 3 { assert raw[0] == 99 } else { assert raw == [1, 0, 2, 99] }
+        }
+        assert Manager.database_get_option_int(mut db, c"unknown", mut integer, mut err) == NOT_FOUND
+        Manager.release_error(mut err)
+        assert Manager.database_release(mut db, mut err) == OK
+        Manager.release_error(mut err)
+    }
+}
+
+test "connection metadata filters and autocommit" {
+    provide { Manager } {
+        let db = Database.empty()
+        let conn = Connection.empty()
+        let err = Error.empty()
+        open_sqlite(mut db, mut conn, mut err)
+        let value = std.Vec.zeroed_u8(5)
+        let length: u64 = 0
+        assert Manager.connection_get_option(mut conn, c"adbc.connection.autocommit", mut value.view_of_mut(), mut length, mut err) == OK
+        assert value == [116, 114, 117, 101, 0]
+        let unsupported = Stream.empty()
+        assert Manager.connection_get_statistic_names(mut conn, mut unsupported, mut err) == NOT_IMPLEMENTED
+        Manager.release_error(mut err)
+        let selections: Vec<Option<Vec<u32>>> = [.None, .Some([0])]
+        for selection in selections {
+            let stream = Stream.empty()
+            assert conn.get_info(selection, mut stream, mut err) == OK
+            defer Manager.release_stream(mut stream)
+            let batch = Array.empty()
+            assert Manager.get_next(mut stream, mut batch) == 0
+            defer Manager.release_array(mut batch)
+            if selection is .Some(codes) {
+                assert batch.len() == codes.len().to_i64()
+            } else {
+                assert batch.len() > 1
+            }
+        }
+        let filters: Vec<Option<Vec<str>>> = [.None, .Some([]), .Some(["table", "view"])]
+        for types in filters {
+            let stream = Stream.empty()
+            assert conn.get_objects(0, .None, .None, .None, types, .None, mut stream, mut err) == OK
+            Manager.release_stream(mut stream)
+        }
+        assert Manager.connection_release(mut conn, mut err) == OK
+        assert Manager.database_release(mut db, mut err) == OK
+        Manager.release_error(mut err)
+    }
+}
+
+test "statement reuse preserves ordered rows across batch sizes" {
+    provide { Manager } {
+        let db = Database.empty()
+        let conn = Connection.empty()
+        let stmt = Statement.empty()
+        let err = Error.empty()
+        open_sqlite(mut db, mut conn, mut err)
+        assert Manager.statement_new(mut conn, mut stmt, mut err) == OK
+        assert Manager.statement_set_sql_query(mut stmt, c"SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3", mut err) == OK
+        let key = c"adbc.sqlite.query.batch_rows"
+        for size in 1..5 {
+            let rows: i64 = 0
+            assert Manager.statement_set_option_int(mut stmt, key, size.to_i64(), mut err) == OK
+            assert Manager.statement_get_option_int(mut stmt, key, mut rows, mut err) == OK
+            assert rows == size.to_i64()
+            let stream = Stream.empty()
+            assert Manager.statement_execute_query(mut stmt, mut stream, mut rows, mut err) == OK
+            defer Manager.release_stream(mut stream)
+            let seen: i64 = 0
+            loop {
+                let .Some(batch) = stream.next()? else { break }
+                assert batch.num_rows() <= size
+                let .Primitive(values) = batch.column(0) else { fail arrow.Error.InvalidBatch }
+                for i in 0..batch.num_rows() {
+                    seen += 1
+                    assert values.i64_at(i) == seen
+                }
+            }
+            assert seen == 3
+        }
+        assert Manager.statement_release(mut stmt, mut err) == OK
+        assert Manager.statement_release(mut stmt, mut err) == INVALID_STATE
+        Manager.release_error(mut err)
+        assert Manager.connection_release(mut conn, mut err) == OK
+        assert Manager.database_release(mut db, mut err) == OK
+        Manager.release_error(mut err)
+    }
+}
+
+test "failed bind retains source and copies diagnostics" {
+    provide { Manager } {
+        let stmt = Statement.empty()
+        let err = Error.empty()
+        let params = arrow.RecordBatch.new(arrow.Schema.new([arrow.Field.new("x", .Int64, false)]), [arrow.Array.from_i64s([42])])?
+        let status = stmt.bind_batch(params, mut err)?
+        assert status == INVALID_STATE
+        let saved = err.diagnostic(status)?
+        let small: Vec<u8> = [99]
+        assert Manager.error_message(err, mut small.view_of_mut()) == saved.message.len()
+        assert small[0] == 99
+        Manager.release_error(mut err)
+        assert saved.message.len() > 1
+        assert params.num_rows() == 1
+    }
+}
+
+test "database and connection release transitions before init" {
+    provide { Manager } {
+        let err = Error.empty()
+        let db = Database.empty()
+        let conn = Connection.empty()
+        let expected: Vec<u8> = [INVALID_STATE, OK, INVALID_STATE]
+        for i in 0..expected.len() {
+            if i == 1 {
+                assert Manager.database_new(mut db, mut err) == OK
+                assert Manager.connection_new(mut conn, mut err) == OK
+            }
+            assert Manager.connection_release(mut conn, mut err) == expected[i]
+            Manager.release_error(mut err)
+            assert Manager.database_release(mut db, mut err) == expected[i]
+            Manager.release_error(mut err)
+        }
+    }
+}

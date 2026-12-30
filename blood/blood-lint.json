@@ -1,0 +1,12 @@
+{
+  "affine": [
+    "adbc.Array",
+    "adbc.Connection",
+    "adbc.Database",
+    "adbc.Error",
+    "adbc.Partitions",
+    "adbc.Schema",
+    "adbc.Statement",
+    "adbc.Stream"
+  ]
+}
