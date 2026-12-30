@@ -123,8 +123,6 @@ use adbc_ffi::options::{
     set_option_connection_raw, set_option_database, set_option_statement_raw,
 };
 use arrow_array::ffi::{FFI_ArrowSchema, to_ffi};
-// TODO: Remove this once the minimum supported Arrow version is 60.1.0.
-#[allow(deprecated)]
 use arrow_array::ffi_stream::FFI_ArrowArrayStream;
 use arrow_array::{Array, RecordBatch, RecordBatchReader, StructArray};
 
@@ -833,9 +831,9 @@ impl ManagedConnectionInner {
 
 impl Drop for ManagedConnectionInner {
     fn drop(&mut self) {
-        // Errors cannot be reported from Drop. If the lock is poisoned, release
-        // returns an error without calling the driver since using the handle
-        // may be unsafe.
+        // Errors cannot be reported from Drop. A Rust panic probably leaves
+        // the FFI handle intact, but a poisoned lock means we can't be sure
+        // of its state. It's safer to leak the handle than to try to release it.
         let _ = self.release();
     }
 }
@@ -1320,6 +1318,11 @@ struct ManagedStatementInner {
     released: bool,
 }
 /// Implementation of [Statement].
+///
+/// Avoid passing a reader returned by [Statement::execute] back to
+/// [Statement::bind_stream] on the same statement or one of its clones.
+/// The reader keeps the statement alive, and the driver may retain the reader
+/// until the statement is released. This cycle can leak both resources.
 #[derive(Clone)]
 pub struct ManagedStatement {
     inner: Arc<ManagedStatementInner>,
@@ -1697,9 +1700,9 @@ impl ManagedStatementInner {
 
 impl Drop for ManagedStatementInner {
     fn drop(&mut self) {
-        // Errors cannot be reported from Drop. If the lock is poisoned, release
-        // returns an error without calling the driver since using the handle
-        // may be unsafe.
+        // Errors cannot be reported from Drop. A Rust panic probably leaves
+        // the FFI handle intact, but a poisoned lock means we can't be sure
+        // of its state. It's safer to leak the handle than to try to release it.
         let _ = self.release();
     }
 }
