@@ -236,6 +236,10 @@ class ConnectionTest < Test::Unit::TestCase
     assert_equal("main", @connection.current_catalog)
   end
 
+  def test_current_db_schema
+    assert_equal("", @connection.current_db_schema)
+  end
+
   def test_get_objects
     assert_equal([
                    [

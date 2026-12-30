@@ -554,6 +554,10 @@ class ConnectionTest < Test::Unit::TestCase
     assert_equal(@test_db_name, @connection.current_catalog)
   end
 
+  def test_current_db_schema
+    assert_equal("public", @connection.current_db_schema)
+  end
+
   def test_ingest_target_db_schema
     execute_sql(@connection, "CREATE SCHEMA other", need_result: false)
     execute_sql(@connection,
