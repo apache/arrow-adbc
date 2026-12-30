@@ -37,7 +37,7 @@ fetchcontent_makeavailable(fmt)
 
 fetchcontent_declare(nanoarrow
                      GIT_REPOSITORY https://github.com/apache/arrow-nanoarrow.git
-                     GIT_TAG apache-arrow-nanoarrow-0.9.0
+                     GIT_TAG apache-arrow-nanoarrow-0.10.0
                      GIT_SHALLOW TRUE
                      EXCLUDE_FROM_ALL)
 fetchcontent_makeavailable(nanoarrow)
