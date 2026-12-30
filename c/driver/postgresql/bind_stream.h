@@ -370,8 +370,6 @@ struct BindStream {
       status = MakeStatus(result, "[libpq] Failed to execute COPY statement: {} {}",
                           PQresStatus(pg_status), PQerrorMessage(pg_conn));
     } else if (rows_affected) {
-      // Rows sent may not all be inserted (e.g. a BEFORE INSERT trigger can skip
-      // rows), so report the number PostgreSQL inserted from the command tag.
       const char* first = PQcmdTuples(result);
       const char* last = first + std::strlen(first);
       int64_t inserted = 0;
