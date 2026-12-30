@@ -523,13 +523,11 @@ TEST_F(PostgresConnectionTest, GetObjectsColumnMetadata) {
     ASSERT_THAT(AdbcStatementExecuteQuery(&stmt.value, nullptr, nullptr, &error),
                 IsOkStatus(&error));
   }
-  using Opt = std::optional<int>;
-  constexpr auto NA = std::nullopt;
   struct Expected {
     int type;
     int size;
-    Opt scale;
-    Opt sub;
+    std::optional<int> scale;
+    std::optional<int> sub;
   };
   // Type and subcode are literal Flight SQL XdbcDataType and XdbcDatetimeSubcode
   // values so this test checks the driver's enum values independently.
@@ -543,29 +541,29 @@ TEST_F(PostgresConnectionTest, GetObjectsColumnMetadata) {
   // second precision. Unlike pgJDBC, we return null for floating-point types
   // and when scale does not apply, including arrays and year-to-month intervals.
   const std::vector<Expected> expected = {
-      {4, 10, 0, NA},             // i integer
-      {7, 8, NA, NA},             // f real
-      {8, 17, NA, NA},            // d double precision
-      {2, 0, NA, NA},             // n numeric
-      {12, 10, NA, NA},           // v varchar(10)
-      {-3, INT32_MAX, NA, NA},    // b bytea
-      {9, 13, NA, 1},             // dt date
-      {9, 8, 0, 2},               // tm time(0)
-      {9, 17, 1, 4},              // tz timetz(1)
-      {9, 26, 3, 3},              // ts timestamp(3)
-      {9, 35, 6, 5},              // tzt timestamptz(6)
-      {10, 49, 6, 0},             // iv interval
-      {10, 49, NA, 7},            // ym interval year to month
-      {10, 49, 3, 10},            // ds interval day to second(3)
-      {50, 7, NA, NA},            // a numeric(7,2)[]
-      {2, 12, 2, NA},             // price adbc_price
-      {12, INT32_MAX, NA, NA},    // color adbc_color
-      {17, INT32_MAX, NA, NA},    // pair adbc_pair
-      {0, INT32_MAX, NA, NA},     // pt point
-      {2016, INT32_MAX, NA, NA},  // j jsonb
-      {-11, INT32_MAX, NA, NA},   // u uuid
-      {16, 1, NA, NA},            // flag boolean
-      {2009, INT32_MAX, NA, NA},  // doc xml
+      {4, 10, 0, std::nullopt},                       // i integer
+      {7, 8, std::nullopt, std::nullopt},             // f real
+      {8, 17, std::nullopt, std::nullopt},            // d double precision
+      {2, 0, std::nullopt, std::nullopt},             // n numeric
+      {12, 10, std::nullopt, std::nullopt},           // v varchar(10)
+      {-3, INT32_MAX, std::nullopt, std::nullopt},    // b bytea
+      {9, 13, std::nullopt, 1},                       // dt date
+      {9, 8, 0, 2},                                   // tm time(0)
+      {9, 17, 1, 4},                                  // tz timetz(1)
+      {9, 26, 3, 3},                                  // ts timestamp(3)
+      {9, 35, 6, 5},                                  // tzt timestamptz(6)
+      {10, 49, 6, 0},                                 // iv interval
+      {10, 49, std::nullopt, 7},                      // ym interval year to month
+      {10, 49, 3, 10},                                // ds interval day to second(3)
+      {50, 7, std::nullopt, std::nullopt},            // a numeric(7,2)[]
+      {2, 12, 2, std::nullopt},                       // price adbc_price
+      {12, INT32_MAX, std::nullopt, std::nullopt},    // color adbc_color
+      {17, INT32_MAX, std::nullopt, std::nullopt},    // pair adbc_pair
+      {0, INT32_MAX, std::nullopt, std::nullopt},     // pt point
+      {2016, INT32_MAX, std::nullopt, std::nullopt},  // j jsonb
+      {-11, INT32_MAX, std::nullopt, std::nullopt},   // u uuid
+      {16, 1, std::nullopt, std::nullopt},            // flag boolean
+      {2009, INT32_MAX, std::nullopt, std::nullopt},  // doc xml
   };
   for (const char* filter : std::array<const char*, 2>{nullptr, "ts"}) {
     adbc_validation::StreamReader reader;
@@ -582,7 +580,7 @@ TEST_F(PostgresConnectionTest, GetObjectsColumnMetadata) {
     for (int64_t i = 0; i < data->xdbc_data_type_array->length; ++i) {
       SCOPED_TRACE(i);
       const auto& row = expected[filter ? 9 : i];
-      auto get = [i](ArrowArrayView* field) -> Opt {
+      auto get = [i](ArrowArrayView* field) -> std::optional<int> {
         if (ArrowArrayViewIsNull(field, i)) return std::nullopt;
         return static_cast<int>(ArrowArrayViewGetIntUnsafe(field, i));
       };

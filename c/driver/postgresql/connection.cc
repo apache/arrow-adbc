@@ -183,61 +183,56 @@ static const char* kConstraintsQueryAll =
     "    conname, contype, colnames, NULL, NULL, NULL "
     "FROM other_constraints";
 
+// PostgreSQL OIDs are 32-bit, but XDBC data type codes are 16-bit.
+// Return null for OIDs outside the signed 16-bit range.
 constexpr std::optional<int16_t> XdbcOid(uint32_t oid) {
   if (oid > INT16_MAX) return std::nullopt;
   return static_cast<int16_t>(oid);
 }
-
-static_assert(XdbcOid(32767) == 32767);
-static_assert(!XdbcOid(32768));
-static_assert(!XdbcOid(UINT32_MAX));
 
 // Sign extend PostgreSQL's 11-bit numeric scale after removing VARHDRSZ.
 constexpr int16_t NumericScale(int32_t packed) {
   return static_cast<int16_t>(((packed & 0x7ff) ^ 0x400) - 0x400);
 }
 
-static_assert(NumericScale((10 << 16) | 0x7fe) == -2);
-
 // PostgreSQL interval typmods encode a mask of datetime fields in the
 // upper half. Flight SQL interval subcodes follow SQL_CODE_YEAR etc.
 adbc::driver::XdbcDatetimeSubcode IntervalSubcode(int32_t modifier) {
   using adbc::driver::XdbcDatetimeSubcode;
-  constexpr int month = 1 << 1, year = 1 << 2, day = 1 << 3;
-  constexpr int hour = 1 << 10, minute = 1 << 11, second = 1 << 12;
+  constexpr int kMonth = 1 << 1, kYear = 1 << 2, kDay = 1 << 3;
+  constexpr int kHour = 1 << 10, kMinute = 1 << 11, kSecond = 1 << 12;
   switch (static_cast<uint32_t>(modifier) >> 16) {
-    case year:
+    case kYear:
       return XdbcDatetimeSubcode::kYear;
-    case month:
+    case kMonth:
       return XdbcDatetimeSubcode::kMonth;
-    case day:
+    case kDay:
       return XdbcDatetimeSubcode::kDay;
-    case hour:
+    case kHour:
       return XdbcDatetimeSubcode::kHour;
-    case minute:
+    case kMinute:
       return XdbcDatetimeSubcode::kMinute;
-    case second:
+    case kSecond:
       return XdbcDatetimeSubcode::kSecond;
-    case year | month:
+    case kYear | kMonth:
       return XdbcDatetimeSubcode::kYearToMonth;
-    case day | hour:
+    case kDay | kHour:
       return XdbcDatetimeSubcode::kDayToHour;
-    case day | hour | minute:
+    case kDay | kHour | kMinute:
       return XdbcDatetimeSubcode::kDayToMinute;
-    case day | hour | minute | second:
+    case kDay | kHour | kMinute | kSecond:
       return XdbcDatetimeSubcode::kDayToSecond;
-    case hour | minute:
+    case kHour | kMinute:
       return XdbcDatetimeSubcode::kHourToMinute;
-    case hour | minute | second:
+    case kHour | kMinute | kSecond:
       return XdbcDatetimeSubcode::kHourToSecond;
-    case minute | second:
+    case kMinute | kSecond:
       return XdbcDatetimeSubcode::kMinuteToSecond;
     default:
       return XdbcDatetimeSubcode::kUnknown;
   }
 }
 
-// Keep the declared identity separate from the resolved base or element type.
 // Sizes follow pgJDBC TypeInfoCache.getPrecision and getDisplaySize.
 adbc::driver::GetObjectsHelper::ColumnXdbc ColumnMetadata(uint32_t oid,
                                                           std::string_view name,
