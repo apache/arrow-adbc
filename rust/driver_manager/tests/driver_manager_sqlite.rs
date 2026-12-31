@@ -178,11 +178,11 @@ fn test_connection_reader_extends_connection_lifetime() {
     let connection = database.new_connection().unwrap();
     let reader = connection.get_table_types().unwrap();
 
-    let error = connection.release().unwrap_err();
-    assert_eq!(error.status, Status::InvalidState);
+    let connection = connection.release().unwrap().unwrap();
 
     let batch = common::concat_reader(reader);
     assert_eq!(batch.num_rows(), 2);
+    drop(connection);
 }
 
 #[test]
@@ -297,6 +297,7 @@ fn test_statement_reader_extends_statement_lifetime() {
         .unwrap();
     let reader = statement.execute().unwrap();
 
+    let statement = statement.release().unwrap().unwrap();
     drop(statement);
     drop(connection);
     drop(database);

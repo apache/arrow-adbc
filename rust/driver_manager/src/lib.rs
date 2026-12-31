@@ -879,16 +879,17 @@ impl adbc_core::CancelHandle for ConnectionCancelHandle {
 impl ManagedConnection {
     /// Attempts to release the connection.
     ///
-    /// Returns an error if clones or readers still hold the connection. Otherwise,
-    /// returns any error reported by the driver while releasing the connection.
-    pub fn release(self) -> Result<()> {
-        let mut inner = Arc::try_unwrap(self.inner).map_err(|_| {
-            Error::with_message_and_status(
-                "[Driver Manager] connection is still in use",
-                Status::InvalidState,
-            )
-        })?;
-        inner.release()
+    /// If clones, statements, or readers still hold the connection, returns
+    /// `Ok(Some(self))` without releasing it. Otherwise, the connection is
+    /// consumed and this returns `Ok(None)` on success or an error if releasing
+    /// it fails.
+    pub fn release(self) -> Result<Option<Self>> {
+        let mut inner = match Arc::try_unwrap(self.inner) {
+            Ok(inner) => inner,
+            Err(inner) => return Ok(Some(Self { inner })),
+        };
+        inner.release()?;
+        Ok(None)
     }
 
     fn ffi_driver(&self) -> &adbc_ffi::FFI_AdbcDriver {
@@ -1331,16 +1332,16 @@ pub struct ManagedStatement {
 impl ManagedStatement {
     /// Attempts to release the statement.
     ///
-    /// Returns an error if clones or readers still hold the statement. Otherwise,
-    /// returns any error reported by the driver while releasing the statement.
-    pub fn release(self) -> Result<()> {
-        let mut inner = Arc::try_unwrap(self.inner).map_err(|_| {
-            Error::with_message_and_status(
-                "[Driver Manager] statement is still in use",
-                Status::InvalidState,
-            )
-        })?;
-        inner.release()
+    /// If clones or readers still hold the statement, returns `Ok(Some(self))`
+    /// without releasing it. Otherwise, the statement is consumed and this
+    /// returns `Ok(None)` on success or an error if releasing it fails.
+    pub fn release(self) -> Result<Option<Self>> {
+        let mut inner = match Arc::try_unwrap(self.inner) {
+            Ok(inner) => inner,
+            Err(inner) => return Ok(Some(Self { inner })),
+        };
+        inner.release()?;
+        Ok(None)
     }
 
     fn driver_version(&self) -> AdbcVersion {

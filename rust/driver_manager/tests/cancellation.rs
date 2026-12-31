@@ -412,10 +412,10 @@ impl Object {
         }
     }
 
-    fn release(self) -> Result<()> {
+    fn release(self) -> Result<Option<Self>> {
         match self {
-            Self::Connection(connection) => connection.release(),
-            Self::Statement(statement) => statement.release(),
+            Self::Connection(connection) => Ok(connection.release()?.map(Self::Connection)),
+            Self::Statement(statement) => Ok(statement.release()?.map(Self::Statement)),
         }
     }
 }
@@ -508,12 +508,12 @@ fn explicit_release_requires_unique_ownership() -> TestResult {
         let (state, object) = setup::<false>(kind, AdbcVersion::V110)?;
         let clone = object.clone();
 
-        let error = object.release().unwrap_err();
-        assert_eq!(error.status, Status::InvalidState);
+        let object = object.release().unwrap().unwrap();
         assert_eq!(state.releases(), [0; 4]);
         assert_eq!(release_attempts(), [0; 4]);
 
         drop(clone);
+        assert!(object.release().unwrap().is_none());
         let expected = match kind {
             ObjectKind::Connection => [0, 1, 1, 1],
             ObjectKind::Statement => [1, 1, 1, 1],
@@ -531,7 +531,9 @@ fn explicit_release_propagates_driver_errors() -> TestResult {
         let (state, object) = setup::<false>(kind, AdbcVersion::V110)?;
         state.release_status.store(Status::IO.into(), SeqCst);
 
-        let error = object.release().unwrap_err();
+        let Err(error) = object.release() else {
+            panic!("release unexpectedly succeeded");
+        };
         assert_eq!(error.status, Status::IO);
         assert_eq!(error.message, "release failed");
 
