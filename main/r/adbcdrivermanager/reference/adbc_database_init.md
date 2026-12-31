@@ -109,11 +109,11 @@ environment variable substitution.
 
 ``` r
 adbc_database_init(adbc_driver_void())
-#> <adbc_database at 0x5610c94e6fc0> 
+#> <adbc_database at 0x55dadfb7e540> 
 #> List of 1
 #>  $ driver:<adbc_driver_void> List of 4
 #>   ..$ load_flags      : int 15
-#>   ..$ driver_init_func:Class 'adbc_driver_init_func' <pointer: 0x7f97e23f29e0> 
+#>   ..$ driver_init_func:Class 'adbc_driver_init_func' <pointer: 0x7f91d35869e0> 
 #>   ..$ .child_count    : int 0
 #>   ..$ version         : int 1001000
 ```
