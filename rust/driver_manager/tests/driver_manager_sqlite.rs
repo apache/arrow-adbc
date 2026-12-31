@@ -178,6 +178,7 @@ fn test_connection_reader_extends_connection_lifetime() {
     let connection = database.new_connection().unwrap();
     let reader = connection.get_table_types().unwrap();
 
+    // reader keeps connection alive => can't release => release returns Ok(Some(connection))
     let connection = connection.release().unwrap().unwrap();
 
     let batch = common::concat_reader(reader);
