@@ -25,6 +25,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -510,18 +511,36 @@ TEST_F(PostgresConnectionTest, GetObjectsColumnMetadata) {
               IsOkStatus(&error));
   Handle<AdbcStatement> stmt;
   ASSERT_THAT(AdbcStatementNew(&connection, &stmt.value, &error), IsOkStatus(&error));
-  for (const char* sql : {"CREATE DOMAIN adbc_price AS numeric(12,2)",
-                          "CREATE TYPE adbc_color AS ENUM ('red')",
-                          "CREATE TYPE adbc_pair AS (x int, y int)",
-                          R"sql(CREATE TABLE adbc_metadata (
+  for (const char* sql :
+       {"CREATE DOMAIN adbc_price AS numeric(12,2)",
+        "CREATE DOMAIN adbc_ids AS integer[]", "CREATE TYPE adbc_color AS ENUM ('red')",
+        "CREATE TYPE adbc_pair AS (x int, y int)",
+        R"sql(CREATE TABLE adbc_metadata (
        i integer, f real, d double precision, n numeric, v varchar(10), b bytea,
        dt date, tm time(0), tz timetz(1), ts timestamp(3), tzt timestamptz(6),
        iv interval, ym interval year to month, ds interval day to second(3),
        a numeric(7,2)[], price adbc_price, color adbc_color, pair adbc_pair,
-       pt point, j jsonb, u uuid, flag boolean, doc xml))sql"}) {
+       pt point, j jsonb, u uuid, flag boolean, doc xml,
+       plain integer[], wrapped adbc_ids))sql"}) {
     ASSERT_THAT(AdbcStatementSetSqlQuery(&stmt.value, sql, &error), IsOkStatus(&error));
     ASSERT_THAT(AdbcStatementExecuteQuery(&stmt.value, nullptr, nullptr, &error),
                 IsOkStatus(&error));
+  }
+  std::optional<int> domain_oid;
+  {
+    adbc_validation::StreamReader reader;
+    ASSERT_THAT(AdbcStatementSetSqlQuery(
+                    &stmt.value, "SELECT 'adbc_ids'::regtype::oid::bigint", &error),
+                IsOkStatus(&error));
+    ASSERT_THAT(
+        AdbcStatementExecuteQuery(&stmt.value, &reader.stream.value, nullptr, &error),
+        IsOkStatus(&error));
+    ASSERT_NO_FATAL_FAILURE(reader.GetSchema());
+    ASSERT_NO_FATAL_FAILURE(reader.Next());
+    ASSERT_NE(reader.array->release, nullptr);
+    ASSERT_EQ(reader.array->length, 1);
+    const auto oid = ArrowArrayViewGetIntUnsafe(reader.array_view->children[0], 0);
+    if (oid <= INT16_MAX) domain_oid = static_cast<int>(oid);
   }
   struct Expected {
     int type;
@@ -564,6 +583,8 @@ TEST_F(PostgresConnectionTest, GetObjectsColumnMetadata) {
       {-11, INT32_MAX, std::nullopt, std::nullopt},   // u uuid
       {16, 1, std::nullopt, std::nullopt},            // flag boolean
       {2009, INT32_MAX, std::nullopt, std::nullopt},  // doc xml
+      {50, 10, std::nullopt, std::nullopt},           // plain integer[]
+      {50, 10, std::nullopt, std::nullopt},           // wrapped adbc_ids
   };
   for (const char* filter : std::array<const char*, 2>{nullptr, "ts"}) {
     adbc_validation::StreamReader reader;
@@ -586,6 +607,14 @@ TEST_F(PostgresConnectionTest, GetObjectsColumnMetadata) {
       };
       if (i == 0) {
         EXPECT_EQ(get(data->xdbc_data_type_array), filter ? 1114 : 23);
+      }
+      const auto name = ArrowArrayViewGetStringUnsafe(data->column_name_array, i);
+      const std::string_view column(name.data, name.size_bytes);
+      if (column == "plain" || column == "wrapped") {
+        const auto type = ArrowArrayViewGetStringUnsafe(data->xdbc_type_name_array, i);
+        EXPECT_EQ(std::string_view(type.data, type.size_bytes),
+                  column == "plain" ? "_int4" : "adbc_ids");
+        EXPECT_EQ(get(data->xdbc_data_type_array), column == "plain" ? 1007 : domain_oid);
       }
       EXPECT_EQ(get(data->xdbc_sql_data_type_array), row.type);
       EXPECT_EQ(get(data->xdbc_column_size_array), row.size);

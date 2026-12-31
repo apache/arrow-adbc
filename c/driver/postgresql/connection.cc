@@ -487,7 +487,7 @@ class PostgresGetObjectsHelper : public adbc::driver::GetObjectsHelper {
     UNWRAP_RESULT(modifier, next_column_[5].ParseInteger());
     const auto name = next_column_[3].value();
     const auto kind = next_column_[6].value();
-    const bool array = next_column_[10].value() == "t";
+    bool array = next_column_[10].value() == "t";
     // Only match built-in names in pg_catalog.
     std::string_view base = next_column_[11].value() == "t" ? name : std::string_view{};
 
@@ -501,13 +501,19 @@ class PostgresGetObjectsHelper : public adbc::driver::GetObjectsHelper {
       } else {
         UNWRAP_RESULT(base_oid, next_column_[9].ParseInteger());
       }
-      base = {};
-      for (const auto& item : kBuiltinTypeItems) {
-        if (item.oid == base_oid) {
-          base = item.typname;
-          break;
-        }
+      auto lookup = [](int64_t type_oid) {
+        return std::find_if(
+            kBuiltinTypeItems.begin(), kBuiltinTypeItems.end(),
+            [type_oid](const auto& item) { return item.oid == type_oid; });
+      };
+      auto item = lookup(base_oid);
+      // A domain has its own input function even when its base is an array.
+      if (kind == "d" && item != kBuiltinTypeItems.end() &&
+          std::string_view(item->typreceive) == "array_recv") {
+        array = true;
+        item = lookup(item->child_oid);
       }
+      base = item == kBuiltinTypeItems.end() ? std::string_view{} : item->typname;
     }
     col.xdbc = ColumnMetadata(static_cast<uint32_t>(oid), name, base, kind,
                               static_cast<int32_t>(modifier), array);
