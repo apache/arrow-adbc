@@ -105,6 +105,7 @@
 
 pub mod error;
 pub mod profile;
+mod reader;
 pub mod search;
 
 use std::cell::UnsafeCell;
@@ -122,9 +123,7 @@ use adbc_ffi::options::{
     set_option_connection_raw, set_option_database, set_option_statement_raw,
 };
 use arrow_array::ffi::{FFI_ArrowSchema, to_ffi};
-// TODO: Remove this once the minimum supported Arrow version is 60.1.0.
-#[allow(deprecated)]
-use arrow_array::ffi_stream::{ArrowArrayStreamReader, FFI_ArrowArrayStream};
+use arrow_array::ffi_stream::FFI_ArrowArrayStream;
 use arrow_array::{Array, RecordBatch, RecordBatchReader, StructArray};
 
 use adbc_core::{
@@ -134,6 +133,7 @@ use adbc_core::{
 };
 use adbc_ffi::driver_method;
 
+use self::reader::LifetimeExtendingReader;
 use self::search::{DriverLibrary, DriverLocator, parse_driver_uri};
 use crate::profile::{
     ConnectionProfile, ConnectionProfileProvider, FilesystemProfileProvider, process_profile_value,
@@ -753,6 +753,7 @@ impl Database for ManagedDatabase {
         let mut inner = ManagedConnectionInner {
             connection: NativeHandle::new(self.connection_new()?),
             database: self.inner.clone(),
+            released: false,
         };
         let connection = inner.connection.value.get_mut();
         let driver = self.ffi_driver();
@@ -778,7 +779,7 @@ struct NativeHandle<T> {
 // which the driver must make thread-safe under the ADBC contract. Raw pointers
 // avoid creating aliased Rust references. The enclosing Arc keeps the handle,
 // its parents, and the driver library alive until all calls finish. Release runs
-// only in the enclosing inner object's Drop, with no concurrent access.
+// only when the enclosing inner object is uniquely owned, with no concurrent access.
 unsafe impl<T: Send> Sync for NativeHandle<T> {}
 
 impl<T> NativeHandle<T> {
@@ -801,22 +802,39 @@ impl<T> NativeHandle<T> {
 struct ManagedConnectionInner {
     connection: NativeHandle<adbc_ffi::FFI_AdbcConnection>,
     database: Arc<ManagedDatabaseInner>,
+    released: bool,
+}
+
+impl ManagedConnectionInner {
+    fn release(&mut self) -> Result<()> {
+        if self.released {
+            return Ok(());
+        }
+
+        let driver = &self.database.driver.driver;
+        let _guard = self.connection.lock().map_err(|e| {
+            Error::with_message_and_status(
+                format!("[Driver Manager] connection is poisoned: {e:?}"),
+                Status::Internal,
+            )
+        })?;
+        // Do not attempt release again from Drop, even if the driver returns an error.
+        self.released = true;
+
+        let connection = self.connection.get();
+        let mut error = adbc_ffi::FFI_AdbcError::with_driver(driver);
+        let method = driver_method!(driver, ConnectionRelease);
+        let status = unsafe { method(connection, &mut error) };
+        check_status(status, error)
+    }
 }
 
 impl Drop for ManagedConnectionInner {
     fn drop(&mut self) {
-        let driver = &self.database.driver.driver;
-        if !self.connection.mu.is_poisoned() {
-            let connection = self.connection.get();
-            let method = driver_method!(driver, ConnectionRelease);
-            // TODO(alexandreyc): how should we handle `ConnectionRelease` failing?
-            // See: https://github.com/apache/arrow-adbc/pull/1742#discussion_r1574388409
-            unsafe { method(connection, null_mut()) };
-        }
-        // We could still drop here but if the lock is poisoned, we have no
-        // clue what the status is. Since a panic comes from Rust code,
-        // _probably_ the FFI handle is unharmed. But I think it's safer to
-        // leak than to try to release.
+        // Errors cannot be reported from Drop. A Rust panic probably leaves
+        // the FFI handle intact, but a poisoned lock means we can't be sure
+        // of its state. It's safer to leak the handle than to try to release it.
+        let _ = self.release();
     }
 }
 
@@ -859,6 +877,21 @@ impl adbc_core::CancelHandle for ConnectionCancelHandle {
 }
 
 impl ManagedConnection {
+    /// Attempts to release the connection.
+    ///
+    /// If clones, statements, or readers still hold the connection, returns
+    /// `Ok(Some(self))` without releasing it. Otherwise, the connection is
+    /// consumed and this returns `Ok(None)` on success or an error if releasing
+    /// it fails.
+    pub fn release(self) -> Result<Option<Self>> {
+        let mut inner = match Arc::try_unwrap(self.inner) {
+            Ok(inner) => inner,
+            Err(inner) => return Ok(Some(Self { inner })),
+        };
+        inner.release()?;
+        Ok(None)
+    }
+
     fn ffi_driver(&self) -> &adbc_ffi::FFI_AdbcDriver {
         &self.inner.database.driver.driver
     }
@@ -981,6 +1014,7 @@ impl Connection for ManagedConnection {
         let inner = Arc::new(ManagedStatementInner {
             statement: NativeHandle::new(statement),
             connection: self.inner.clone(),
+            released: false,
         });
 
         Ok(Self::StatementType { inner })
@@ -1045,9 +1079,7 @@ impl Connection for ManagedConnection {
         let method = driver_method!(driver, ConnectionGetInfo);
         let status = unsafe { method(connection, codes_ptr, codes_len, &mut stream, &mut error) };
         check_status(status, error)?;
-        // TODO: Remove this once the minimum supported Arrow version is 60.1.0.
-        #[allow(deprecated)]
-        let reader = ArrowArrayStreamReader::try_new(stream)?;
+        let reader = LifetimeExtendingReader::new(stream, self.inner.clone())?;
         Ok(Box::new(reader))
     }
 
@@ -1116,9 +1148,7 @@ impl Connection for ManagedConnection {
         };
         check_status(status, error)?;
 
-        // TODO: Remove this once the minimum supported Arrow version is 60.1.0.
-        #[allow(deprecated)]
-        let reader = ArrowArrayStreamReader::try_new(stream)?;
+        let reader = LifetimeExtendingReader::new(stream, self.inner.clone())?;
         Ok(Box::new(reader))
     }
 
@@ -1167,9 +1197,7 @@ impl Connection for ManagedConnection {
             )
         };
         check_status(status, error)?;
-        // TODO: Remove this once the minimum supported Arrow version is 60.1.0.
-        #[allow(deprecated)]
-        let reader = ArrowArrayStreamReader::try_new(stream)?;
+        let reader = LifetimeExtendingReader::new(stream, self.inner.clone())?;
         Ok(Box::new(reader))
     }
 
@@ -1193,9 +1221,7 @@ impl Connection for ManagedConnection {
         let method = driver_method!(driver, ConnectionGetStatisticNames);
         let status = unsafe { method(connection, &mut stream, &mut error) };
         check_status(status, error)?;
-        // TODO: Remove this once the minimum supported Arrow version is 60.1.0.
-        #[allow(deprecated)]
-        let reader = ArrowArrayStreamReader::try_new(stream)?;
+        let reader = LifetimeExtendingReader::new(stream, self.inner.clone())?;
         Ok(Box::new(reader))
     }
 
@@ -1252,9 +1278,7 @@ impl Connection for ManagedConnection {
         let method = driver_method!(driver, ConnectionGetTableTypes);
         let status = unsafe { method(connection, &mut stream, &mut error) };
         check_status(status, error)?;
-        // TODO: Remove this once the minimum supported Arrow version is 60.1.0.
-        #[allow(deprecated)]
-        let reader = ArrowArrayStreamReader::try_new(stream)?;
+        let reader = LifetimeExtendingReader::new(stream, self.inner.clone())?;
         Ok(Box::new(reader))
     }
 
@@ -1284,9 +1308,7 @@ impl Connection for ManagedConnection {
             )
         };
         check_status(status, error)?;
-        // TODO: Remove this once the minimum supported Arrow version is 60.1.0.
-        #[allow(deprecated)]
-        let reader = ArrowArrayStreamReader::try_new(stream)?;
+        let reader = LifetimeExtendingReader::new(stream, self.inner.clone())?;
         Ok(Box::new(reader))
     }
 }
@@ -1294,14 +1316,34 @@ impl Connection for ManagedConnection {
 struct ManagedStatementInner {
     statement: NativeHandle<adbc_ffi::FFI_AdbcStatement>,
     connection: Arc<ManagedConnectionInner>,
+    released: bool,
 }
 /// Implementation of [Statement].
+///
+/// Avoid passing a reader returned by [Statement::execute] back to
+/// [Statement::bind_stream] on the same statement or one of its clones.
+/// The reader keeps the statement alive, and the driver may retain the reader
+/// until the statement is released. This cycle can leak both resources.
 #[derive(Clone)]
 pub struct ManagedStatement {
     inner: Arc<ManagedStatementInner>,
 }
 
 impl ManagedStatement {
+    /// Attempts to release the statement.
+    ///
+    /// If clones or readers still hold the statement, returns `Ok(Some(self))`
+    /// without releasing it. Otherwise, the statement is consumed and this
+    /// returns `Ok(None)` on success or an error if releasing it fails.
+    pub fn release(self) -> Result<Option<Self>> {
+        let mut inner = match Arc::try_unwrap(self.inner) {
+            Ok(inner) => inner,
+            Err(inner) => return Ok(Some(Self { inner })),
+        };
+        inner.release()?;
+        Ok(None)
+    }
+
     fn driver_version(&self) -> AdbcVersion {
         self.inner.connection.database.driver.version
     }
@@ -1399,9 +1441,7 @@ impl Statement for ManagedStatement {
         let mut stream = FFI_ArrowArrayStream::empty();
         let status = unsafe { method(statement, &mut stream, null_mut(), &mut error) };
         check_status(status, error)?;
-        // TODO: Remove this once the minimum supported Arrow version is 60.1.0.
-        #[allow(deprecated)]
-        let reader = ArrowArrayStreamReader::try_new(stream)?;
+        let reader = LifetimeExtendingReader::new(stream, self.inner.clone())?;
         Ok(Box::new(reader))
     }
 
@@ -1635,19 +1675,35 @@ impl Optionable for ManagedStatement {
     }
 }
 
+impl ManagedStatementInner {
+    fn release(&mut self) -> Result<()> {
+        if self.released {
+            return Ok(());
+        }
+
+        let driver = &self.connection.database.driver.driver;
+        let _guard = self.statement.lock().map_err(|e| {
+            Error::with_message_and_status(
+                format!("[Driver Manager] statement is poisoned: {e:?}"),
+                Status::Internal,
+            )
+        })?;
+        // Do not attempt release again from Drop, even if the driver returns an error.
+        self.released = true;
+
+        let statement = self.statement.get();
+        let mut error = adbc_ffi::FFI_AdbcError::with_driver(driver);
+        let method = driver_method!(driver, StatementRelease);
+        let status = unsafe { method(statement, &mut error) };
+        check_status(status, error)
+    }
+}
+
 impl Drop for ManagedStatementInner {
     fn drop(&mut self) {
-        let driver = &self.connection.database.driver.driver;
-        if !self.statement.mu.is_poisoned() {
-            let statement = self.statement.get();
-            let method = driver_method!(driver, StatementRelease);
-            // TODO(alexandreyc): how should we handle `StatementRelease` failing?
-            // See: https://github.com/apache/arrow-adbc/pull/1742#discussion_r1574388409
-            unsafe { method(statement, null_mut()) };
-        }
-        // We could still drop here but if the lock is poisoned, we have no
-        // clue what the status is. Since a panic comes from Rust code,
-        // _probably_ the FFI handle is unharmed. But I think it's safer to
-        // leak than to try to release.
+        // Errors cannot be reported from Drop. A Rust panic probably leaves
+        // the FFI handle intact, but a poisoned lock means we can't be sure
+        // of its state. It's safer to leak the handle than to try to release it.
+        let _ = self.release();
     }
 }

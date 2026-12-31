@@ -170,6 +170,22 @@ fn test_connection_get_table_types() {
     common::test_connection_get_table_types(&connection, &["table", "view"]);
 }
 
+// Regression test for #5184: a reader must keep its connection alive.
+#[test]
+fn test_connection_reader_extends_connection_lifetime() {
+    let mut driver = get_driver();
+    let database = get_database(&mut driver);
+    let connection = database.new_connection().unwrap();
+    let reader = connection.get_table_types().unwrap();
+
+    // reader keeps connection alive => can't release => release returns Ok(Some(connection))
+    let connection = connection.release().unwrap().unwrap();
+
+    let batch = common::concat_reader(reader);
+    assert_eq!(batch.num_rows(), 2);
+    drop(connection);
+}
+
 #[test]
 fn test_connection_get_info() {
     let mut driver = get_driver();
@@ -262,6 +278,33 @@ fn test_statement_execute() {
     let mut connection = database.new_connection().unwrap();
     let mut statement = connection.new_statement().unwrap();
     common::test_statement_execute(&mut statement);
+}
+
+// Regression test for #5184: a reader must keep its statement and parents alive.
+#[test]
+fn test_statement_reader_extends_statement_lifetime() {
+    let mut driver =
+        ManagedDriver::load_dynamic_from_name("adbc_driver_sqlite", None, AdbcVersion::V110)
+            .unwrap();
+    let database = get_database(&mut driver);
+    let mut connection = database.new_connection().unwrap();
+    let mut statement = connection.new_statement().unwrap();
+    statement
+        .set_sql_query(
+            "WITH RECURSIVE n(x) AS (\
+             SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 5000\
+             ) SELECT x FROM n",
+        )
+        .unwrap();
+    let reader = statement.execute().unwrap();
+
+    let statement = statement.release().unwrap().unwrap();
+    drop(statement);
+    drop(connection);
+    drop(database);
+
+    let num_rows: usize = reader.map(|batch| batch.unwrap().num_rows()).sum();
+    assert_eq!(num_rows, 5000);
 }
 
 #[test]
