@@ -1,8 +1,8 @@
 [wrap-file]
-directory = arrow-nanoarrow-33d2c8b973d8f8f424e02ac92ddeaace2a92f8dd
-source_url = https://github.com/apache/arrow-nanoarrow/archive/33d2c8b973d8f8f424e02ac92ddeaace2a92f8dd.tar.gz
-source_filename = arrow-nanoarrow-33d2c8b973d8f8f424e02ac92ddeaace2a92f8dd.tar.gz
-source_hash = be4d2a6f1467793fe1b02c6ecf12383ed9ecf29557531715a3b9e11578ab18e8
+directory = arrow-nanoarrow-cccc888f60cb834a820e37b8d2371c089c889f5b
+source_url = https://github.com/apache/arrow-nanoarrow/archive/cccc888f60cb834a820e37b8d2371c089c889f5b.tar.gz
+source_filename = arrow-nanoarrow-cccc888f60cb834a820e37b8d2371c089c889f5b.tar.gz
+source_hash = a7b570bf360571e5a5dd3ee94ff9dfac71ffaf1d5ada44fcdb083daeb9fe29d1
 
 [provide]
 nanoarrow = nanoarrow_dep
