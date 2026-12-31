@@ -62,13 +62,13 @@ An object of class 'adbc_connection'
 ``` r
 db <- adbc_database_init(adbc_driver_void())
 adbc_connection_init(db)
-#> <adbc_connection at 0x55dadffca9c0> 
+#> <adbc_connection at 0x560a956a4af0> 
 #> List of 1
-#>  $ database:<adbc_database at 0x55dae0482fc0> 
+#>  $ database:<adbc_database at 0x560a95128240> 
 #> List of 1
 #>   ..$ driver:<adbc_driver_void> List of 4
 #>   .. ..$ load_flags      : int 15
-#>   .. ..$ driver_init_func:Class 'adbc_driver_init_func' <pointer: 0x7f91d35869e0> 
+#>   .. ..$ driver_init_func:Class 'adbc_driver_init_func' <pointer: 0x7fbbb2cec9e0> 
 #>   .. ..$ .child_count    : int 0
 #>   .. ..$ version         : int 1001000
 ```
