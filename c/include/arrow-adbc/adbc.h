@@ -2654,6 +2654,9 @@ AdbcStatusCode AdbcConnectionInit(struct AdbcConnection* connection,
 
 /// \brief Destroy this connection.
 ///
+/// Since ADBC 1.2.0: if autocommit is disabled, releasing the connection must
+/// roll back any pending transactions.
+///
 /// \param[in] connection The connection to release.
 /// \param[out] error An optional location to return an error
 ///   message if necessary.
