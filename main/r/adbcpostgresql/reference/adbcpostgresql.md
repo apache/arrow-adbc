@@ -77,7 +77,7 @@ An
 adbcpostgresql()
 #> <adbcpostgresql_driver_postgresql> List of 4
 #>  $ load_flags      : int 15
-#>  $ driver_init_func:Class 'adbc_driver_init_func' <pointer: 0x7faa497d5640> 
+#>  $ driver_init_func:Class 'adbc_driver_init_func' <pointer: 0x7f658cc73e40> 
 #>  $ .child_count    : int 0
 #>  $ version         : int 1001000
 ```
