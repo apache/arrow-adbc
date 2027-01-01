@@ -712,6 +712,7 @@ class Driver {
     AdbcStatusCode status = private_data->Init(connection->private_data, error);
     if (status != ADBC_STATUS_OK) {
       delete private_data;
+      return status;
     }
 
     statement->private_data = private_data;
