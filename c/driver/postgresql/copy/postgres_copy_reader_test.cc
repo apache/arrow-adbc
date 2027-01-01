@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -33,9 +34,17 @@ class PostgresCopyStreamTester {
  public:
   ArrowErrorCode Init(const PostgresType& root_type, ArrowError* error = nullptr) {
     NANOARROW_RETURN_NOT_OK(reader_.Init(root_type));
-    NANOARROW_RETURN_NOT_OK(reader_.InferOutputSchema("PostgreSQL Tester", error));
-    NANOARROW_RETURN_NOT_OK(reader_.InitFieldReaders(error));
+    NANOARROW_RETURN_NOT_OK(reader_.InferOutputSchema(
+        InferSchemaOptions{.vendor_name = "PostgreSQL Tester"}, error));
+    NANOARROW_RETURN_NOT_OK(reader_.InitFieldReaders(ConvertOptions{}, error));
     return NANOARROW_OK;
+  }
+
+  ArrowErrorCode InitWithSchema(const PostgresType& root_type, ArrowSchema* schema,
+                                const ConvertOptions& options) {
+    NANOARROW_RETURN_NOT_OK(reader_.Init(root_type));
+    NANOARROW_RETURN_NOT_OK(reader_.SetOutputSchema(schema, nullptr));
+    return reader_.InitFieldReaders(options, nullptr);
   }
 
   ArrowErrorCode ReadAll(ArrowBufferView* data, ArrowError* error = nullptr) {
@@ -466,6 +475,92 @@ TEST(PostgresCopyUtilsTest, PostgresCopyReadNumeric16_10) {
   EXPECT_EQ(std::string(item.data, item.size_bytes), "-1.0123456789");
   item = ArrowArrayViewGetStringUnsafe(array_view->children[0], 5);
   EXPECT_EQ(std::string(item.data, item.size_bytes), "nan");
+}
+
+TEST(PostgresCopyUtilsTest, PostgresCopyReadNumericFloat64) {
+  ArrowBufferView data;
+  data.data.as_uint8 = kTestPgCopyNumeric;
+  data.size_bytes = sizeof(kTestPgCopyNumeric);
+  PostgresType input(PostgresTypeId::kRecord);
+  input.AppendChild("col", PostgresType(PostgresTypeId::kNumeric));
+  nanoarrow::UniqueSchema requested;
+  ArrowSchemaInit(requested.get());
+  ASSERT_EQ(ArrowSchemaSetTypeStruct(requested.get(), 1), NANOARROW_OK);
+  ASSERT_EQ(ArrowSchemaSetType(requested->children[0], NANOARROW_TYPE_DOUBLE),
+            NANOARROW_OK);
+  PostgresCopyStreamTester tester;
+  ASSERT_EQ(tester.InitWithSchema(input, requested.get(), ConvertOptions{}),
+            NANOARROW_OK);
+  ASSERT_EQ(tester.ReadAll(&data), ENODATA);
+  ASSERT_EQ(data.size_bytes, 0);
+  nanoarrow::UniqueArray array;
+  ASSERT_EQ(tester.GetArray(array.get()), NANOARROW_OK);
+  auto* child = array->children[0];
+  ASSERT_EQ(child->length, 9);
+  const auto* values = static_cast<const double*>(child->buffers[1]);
+  EXPECT_EQ(values[0], 1000000);
+  EXPECT_EQ(values[1], 0.00001234);
+  EXPECT_EQ(values[2], 1);
+  EXPECT_EQ(values[3], -123.456);
+  EXPECT_EQ(values[4], 123.456);
+  EXPECT_TRUE(std::isnan(values[5]));
+  EXPECT_EQ(values[6], -std::numeric_limits<double>::infinity());
+  EXPECT_EQ(values[7], std::numeric_limits<double>::infinity());
+  EXPECT_FALSE(ArrowBitGet(static_cast<const uint8_t*>(child->buffers[0]), 8));
+}
+
+TEST(PostgresCopyUtilsTest, PostgresCopyReadNumericDecimal) {
+  for (int precision : {16, 76}) {
+    PostgresType input(PostgresTypeId::kRecord);
+    input.AppendChild("col", PostgresType(PostgresTypeId::kNumeric));
+    nanoarrow::UniqueSchema requested;
+    ArrowSchemaInit(requested.get());
+    ASSERT_EQ(ArrowSchemaSetTypeStruct(requested.get(), 1), NANOARROW_OK);
+    ASSERT_EQ(ArrowSchemaSetTypeDecimal(
+                  requested->children[0],
+                  precision == 16 ? NANOARROW_TYPE_DECIMAL128 : NANOARROW_TYPE_DECIMAL256,
+                  precision, 10),
+              NANOARROW_OK);
+    for (auto behavior : {NumberNanBehavior::kError, NumberNanBehavior::kNull}) {
+      ArrowBufferView data;
+      data.data.as_uint8 = kTestPgCopyNumeric16_10;
+      data.size_bytes = sizeof(kTestPgCopyNumeric16_10);
+      nanoarrow::UniqueSchema copy;
+      ASSERT_EQ(ArrowSchemaDeepCopy(requested.get(), copy.get()), NANOARROW_OK);
+      PostgresCopyStreamTester tester;
+      ASSERT_EQ(tester.InitWithSchema(input, copy.get(),
+                                      ConvertOptions{.number_nan_behavior = behavior}),
+                NANOARROW_OK);
+      ArrowError error{};
+      if (behavior == NumberNanBehavior::kError) {
+        ASSERT_EQ(tester.ReadAll(&data, &error), EINVAL);
+        EXPECT_NE(std::string(error.message).find("NaN"), std::string::npos);
+        continue;
+      }
+      ASSERT_EQ(tester.ReadAll(&data), ENODATA);
+      ASSERT_EQ(data.size_bytes, 0);
+      nanoarrow::UniqueArray array;
+      ASSERT_EQ(tester.GetArray(array.get()), NANOARROW_OK);
+      nanoarrow::UniqueSchema schema;
+      tester.GetSchema(schema.get());
+      nanoarrow::UniqueArrayView view;
+      ASSERT_EQ(ArrowArrayViewInitFromSchema(view.get(), schema.get(), nullptr), 0);
+      ASSERT_EQ(ArrowArrayViewSetArray(view.get(), array.get(), nullptr), 0);
+      auto* child = view->children[0];
+      ASSERT_EQ(child->length, 7);
+      ArrowDecimal decimal;
+      ArrowDecimalInit(&decimal, precision == 16 ? 128 : 256, precision, 10);
+      const int64_t coefficients[] = {0, 10123400000, 10123456789, -10123400000,
+                                      -10123456789};
+      for (int i = 0; i < 5; ++i) {
+        ASSERT_FALSE(ArrowArrayViewIsNull(child, i));
+        ArrowArrayViewGetDecimalUnsafe(child, i, &decimal);
+        EXPECT_EQ(ArrowDecimalGetIntUnsafe(&decimal), coefficients[i]);
+      }
+      EXPECT_TRUE(ArrowArrayViewIsNull(child, 5));
+      EXPECT_TRUE(ArrowArrayViewIsNull(child, 6));
+    }
+  }
 }
 
 TEST(PostgresCopyUtilsTest, PostgresCopyReadTimestamp) {
@@ -1219,10 +1314,13 @@ void CheckTemporalPayload(PostgresTypeId type_id, T value, U network_value,
   PostgresType type(type_id);
   nanoarrow::UniqueSchema schema;
   ArrowSchemaInit(schema.get());
-  ASSERT_EQ(type.SetSchema(schema.get(), "PostgreSQL Tester"), NANOARROW_OK);
+  ASSERT_EQ(type.SetSchema(schema.get(),
+                           InferSchemaOptions{.vendor_name = "PostgreSQL Tester"}),
+            NANOARROW_OK);
   ArrowError error{};
   std::unique_ptr<PostgresCopyFieldReader> reader;
-  ASSERT_EQ(MakeCopyFieldReader(type, schema.get(), &reader, &error), NANOARROW_OK)
+  ASSERT_EQ(MakeCopyFieldReader(type, schema.get(), ConvertOptions{}, &reader, &error),
+            NANOARROW_OK)
       << error.message;
   nanoarrow::UniqueArray array;
   ASSERT_NO_FATAL_FAILURE(InitReaderForTest(reader.get(), schema.get(), &array));
