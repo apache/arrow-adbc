@@ -76,6 +76,9 @@ def on_missing_reference(app, env, node, contnode):
         "CapsuleType",
         # Internal API
         "DbapiBackend",
+        # Typing helpers
+        "_ArrowArrayExportable",
+        "_ArrowStreamExportable",
     }:
         return contnode
 
