@@ -18,6 +18,8 @@
 #pragma once
 
 #include <algorithm>
+#include <charconv>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <string>
@@ -367,6 +369,12 @@ struct BindStream {
     if (pg_status != PGRES_COMMAND_OK) {
       status = MakeStatus(result, "[libpq] Failed to execute COPY statement: {} {}",
                           PQresStatus(pg_status), PQerrorMessage(pg_conn));
+    } else if (rows_affected) {
+      const char* first = PQcmdTuples(result);
+      const char* last = first + std::strlen(first);
+      int64_t inserted = 0;
+      auto [ptr, ec] = std::from_chars(first, last, inserted);
+      if (first != last && ec == std::errc() && ptr == last) *rows_affected = inserted;
     }
     PQclear(result);
 
