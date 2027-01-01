@@ -83,6 +83,7 @@ class RecipeDirective(SphinxDirective):
 
 
 def setup(app) -> None:
+    app.setup_extension("sphinx_design")
     app.add_config_value(
         "recipe_repo_url_template",
         default=None,

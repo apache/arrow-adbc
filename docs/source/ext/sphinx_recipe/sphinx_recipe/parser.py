@@ -57,6 +57,7 @@ class ParsedRecipe(typing.NamedTuple):
     stderr: list[str]
     category: str | None
     keywords: list[str]
+    full_source: list[str]
 
 
 #: Prepended to the Sphinx output to link to the source of the recipe.
@@ -112,6 +113,8 @@ def parse_recipe_to_fragments(
     fragments = []
     category = None
     keywords = []
+    full_source: list[str] = []
+    dropped_since_last_code = False
 
     fragment = []
     fragment_type = None
@@ -149,6 +152,7 @@ def parse_recipe_to_fragments(
             elif fragment_type in ("stdout", "stderr") and trimmed.startswith(
                 syntax.output_continuation_prefix
             ):
+                line_type = fragment_type
                 line = trimmed[len(syntax.output_continuation_prefix) + 1 :]
             else:
                 line_type = "code"
@@ -159,15 +163,28 @@ def parse_recipe_to_fragments(
                     fragment = []
                 fragment_type = line_type
 
-            # Skip blank code lines (blank lines in reST are significant)
-            if line_type != "code" or line.strip():
-                # Remove trailing newline
-                fragment.append(SourceLine(content=line[:-1], lineno=lineno))
+            content = line.rstrip("\r\n")
+            if line_type == "code":
+                # Skip blank code lines (blank lines in reST are significant)
+                if content.strip():
+                    fragment.append(SourceLine(content=content, lineno=lineno))
+                    full_source.append(content)
+                    dropped_since_last_code = False
+                elif full_source and not (
+                    dropped_since_last_code and full_source[-1] == ""
+                ):
+                    full_source.append("")
+            else:
+                fragment.append(SourceLine(content=content, lineno=lineno))
+                dropped_since_last_code = True
 
         lineno += 1
 
     if fragment:
         fragments.append(SourceFragment(kind=fragment_type, lines=fragment))
+
+    while full_source and full_source[-1] == "":
+        full_source.pop()
 
     # --- Split out output fragments, merge adjacent fragments
     # We render output blocks at the end, so remove them here.  Merging
@@ -203,6 +220,7 @@ def parse_recipe_to_fragments(
         stderr=stderr,
         category=category,
         keywords=keywords,
+        full_source=full_source,
     )
 
 
@@ -274,6 +292,17 @@ def parse_recipe_to_rest(
         generated_lines.append("")
         for line in parsed.stderr:
             generated_lines.append("   " + line)
+        generated_lines.append("")
+
+    code_fragments = sum(1 for fragment in parsed.fragments if fragment.kind == "code")
+    if code_fragments > 1 and parsed.full_source:
+        generated_lines.append(".. dropdown:: Full source")
+        generated_lines.append("")
+        # Indent by 4+4 (8) spaces so tabs stay aligned if parsed from reST text.
+        generated_lines.append(f"    .. code-block:: {syntax.pygments_language}")
+        generated_lines.append("")
+        for line in parsed.full_source:
+            generated_lines.append(f"        {line}" if line else "")
         generated_lines.append("")
 
     return generated_lines
