@@ -1417,6 +1417,62 @@ TEST_F(SqliteReaderTest, InferTypedParams) {
                   "[SQLite] Type mismatch in column 0: expected INT64 but got DOUBLE"));
 }
 
+TEST_F(SqliteReaderTest, BindDictionaryBinary) {
+  // Regression test for https://github.com/apache/arrow-adbc/issues/5202
+  using Bytes = std::vector<std::byte>;
+  const Bytes value = {std::byte{0xff}, std::byte{0x00}};
+
+  for (const auto& field : std::vector<adbc_validation::SchemaField>{
+           {"", NANOARROW_TYPE_BINARY},
+           {"", NANOARROW_TYPE_LARGE_BINARY},
+           {"", NANOARROW_TYPE_BINARY_VIEW},
+           adbc_validation::SchemaField::FixedSize("", NANOARROW_TYPE_FIXED_SIZE_BINARY,
+                                                   2),
+       }) {
+    SCOPED_TRACE(ArrowTypeString(field.type));
+    // Also test an empty value, if the type can represent it
+    const Bytes other = field.type == NANOARROW_TYPE_FIXED_SIZE_BINARY
+                            ? Bytes{std::byte{0x61}, std::byte{0x62}}
+                            : Bytes{};
+
+    Handle<struct ArrowSchema> dict_schema;
+    Handle<struct ArrowArray> dict_batch;
+    ASSERT_THAT(adbc_validation::MakeSchema(&dict_schema.value, {field}), IsOkErrno());
+    ASSERT_THAT(adbc_validation::MakeBatch<Bytes>(&dict_schema.value, &dict_batch.value,
+                                                  /*error=*/nullptr,
+                                                  {value, std::nullopt, other}),
+                IsOkErrno());
+
+    Handle<struct ArrowSchema> schema;
+    Handle<struct ArrowArray> batch;
+    ASSERT_THAT(adbc_validation::MakeSchema(&schema.value, {{"", NANOARROW_TYPE_INT32}}),
+                IsOkErrno());
+    ASSERT_THAT(adbc_validation::MakeBatch<int32_t>(&schema.value, &batch.value,
+                                                    /*error=*/nullptr,
+                                                    {0, 1, 2, std::nullopt, 0}),
+                IsOkErrno());
+    ASSERT_THAT(ArrowSchemaAllocateDictionary(schema->children[0]), IsOkErrno());
+    ArrowSchemaMove(dict_schema->children[0], schema->children[0]->dictionary);
+    ASSERT_THAT(ArrowArrayAllocateDictionary(batch->children[0]), IsOkErrno());
+    ArrowArrayMove(dict_batch->children[0], batch->children[0]->dictionary);
+
+    adbc_validation::StreamReader reader;
+    ASSERT_NO_FATAL_FAILURE(Bind(&batch.value, &schema.value));
+    ASSERT_NO_FATAL_FAILURE(Exec("SELECT typeof(?1), ?1", /*infer_rows=*/5, &reader));
+    ASSERT_EQ(2, reader.schema->n_children);
+    ASSERT_NO_FATAL_FAILURE(reader.Next());
+    ASSERT_NO_FATAL_FAILURE(CompareArray<std::string>(
+        reader.array_view->children[0], {"blob", "null", "blob", "null", "blob"}));
+    ASSERT_EQ(NANOARROW_TYPE_BINARY, reader.fields[1].type);
+    ASSERT_NO_FATAL_FAILURE(
+        CompareArray<Bytes>(reader.array_view->children[1],
+                            {value, std::nullopt, other, std::nullopt, value}));
+
+    ASSERT_EQ(SQLITE_OK, sqlite3_finalize(stmt));
+    stmt = nullptr;
+  }
+}
+
 TEST_F(SqliteReaderTest, BindByName) {
   adbc_validation::StreamReader reader;
   Handle<struct ArrowSchema> schema;
