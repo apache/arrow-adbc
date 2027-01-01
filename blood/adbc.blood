@@ -1,0 +1,796 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+namespace adbc
+
+pub const OK: u8 = 0
+pub const UNKNOWN: u8 = 1
+pub const NOT_IMPLEMENTED: u8 = 2
+pub const NOT_FOUND: u8 = 3
+pub const ALREADY_EXISTS: u8 = 4
+pub const INVALID_ARGUMENT: u8 = 5
+pub const INVALID_STATE: u8 = 6
+pub const INVALID_DATA: u8 = 7
+pub const INTEGRITY: u8 = 8
+pub const INTERNAL: u8 = 9
+pub const IO: u8 = 10
+pub const CANCELLED: u8 = 11
+pub const TIMEOUT: u8 = 12
+pub const UNAUTHENTICATED: u8 = 13
+pub const UNAUTHORIZED: u8 = 14
+
+@repr(C)
+pub struct Database {
+    priv data: u64
+    priv driver: u64
+}
+
+pub fn Database.empty() -> Database {
+    Database { data: 0, driver: 0 }
+}
+
+@repr(C)
+pub struct Connection {
+    priv data: u64
+    priv driver: u64
+}
+
+pub fn Connection.empty() -> Connection {
+    Connection { data: 0, driver: 0 }
+}
+
+@repr(C)
+pub struct Statement {
+    priv data: u64
+    priv driver: u64
+}
+
+pub fn Statement.empty() -> Statement {
+    Statement { data: 0, driver: 0 }
+}
+
+@repr(C)
+pub struct Error {
+    priv message: u64
+    priv vendor_code: i32
+    priv state_low: u32
+    priv state_high: u8
+    priv release: u64
+    priv data: u64
+    priv driver: u64
+}
+
+pub fn Error.empty() -> Error {
+    Error {
+        message: 0
+        vendor_code: std.i32.MIN
+        state_low: 0
+        state_high: 0
+        release: 0
+        data: 0
+        driver: 0
+    }
+}
+
+@repr(C)
+pub struct Partitions {
+    priv count: u64
+    priv partitions: u64
+    priv lengths: u64
+    priv data: u64
+    priv release: u64
+}
+
+pub fn Partitions.empty() -> Partitions {
+    Partitions { count: 0, partitions: 0, lengths: 0, data: 0, release: 0 }
+}
+
+@repr(C)
+pub struct Schema {
+    priv format: u64
+    priv name: u64
+    priv metadata: u64
+    priv flags: i64
+    priv n_children: i64
+    priv children: u64
+    priv dictionary: u64
+    priv release: u64
+    priv data: u64
+}
+
+pub fn Schema.empty() -> Schema {
+    Schema {
+        format: 0
+        name: 0
+        metadata: 0
+        flags: 0
+        n_children: 0
+        children: 0
+        dictionary: 0
+        release: 0
+        data: 0
+    }
+}
+
+@repr(C)
+pub struct Array {
+    priv length: i64
+    priv null_count: i64
+    priv offset: i64
+    priv n_buffers: i64
+    priv n_children: i64
+    priv buffers: u64
+    priv children: u64
+    priv dictionary: u64
+    priv release: u64
+    priv data: u64
+}
+
+pub fn Array.empty() -> Array {
+    Array {
+        length: 0
+        null_count: 0
+        offset: 0
+        n_buffers: 0
+        n_children: 0
+        buffers: 0
+        children: 0
+        dictionary: 0
+        release: 0
+        data: 0
+    }
+}
+
+@repr(C)
+pub struct Stream {
+    priv get_schema: u64
+    priv get_next: u64
+    priv get_last_error: u64
+    priv release: u64
+    priv data: u64
+}
+
+pub fn Stream.empty() -> Stream {
+    Stream { get_schema: 0, get_next: 0, get_last_error: 0, release: 0, data: 0 }
+}
+
+pub fn Partitions.len(parts: Partitions) -> u64 { parts.count }
+pub fn Array.is_end(a: Array) -> bool { a.release == 0 }
+pub fn Array.len(a: Array) -> i64 { a.length }
+pub fn Schema.num_fields(s: Schema) -> i64 { s.n_children }
+pub fn Error.vendor_code(e: Error) -> i32 { e.vendor_code }
+
+/// Low-level ADBC 1.1 API. Use empty outputs and release live handles in reverse
+/// order. A successful bind transfers ownership of the input to the statement.
+pub extern service Manager {
+    fn database_new(mut database: Database, mut error: Error) -> u8 = "AdbcDatabaseNew"
+    fn database_init(mut database: Database, mut error: Error) -> u8 = "AdbcDatabaseInit"
+    fn database_release(mut database: Database, mut error: Error) -> u8 = "AdbcDatabaseRelease"
+    fn database_set_option(
+        mut database: Database,
+        key: std.ffi.CStr,
+        value: std.ffi.CStr,
+        mut error: Error,
+    ) -> u8 = "AdbcDatabaseSetOption"
+    fn database_get_option(
+        mut database: Database,
+        key: std.ffi.CStr,
+        mut value: [u8],
+        mut length: u64,
+        mut error: Error,
+    ) -> u8 = "blood_adbc_database_get_option"
+    fn database_set_option_int(
+        mut database: Database,
+        key: std.ffi.CStr,
+        value: i64,
+        mut error: Error,
+    ) -> u8 = "AdbcDatabaseSetOptionInt"
+    fn database_get_option_int(
+        mut database: Database,
+        key: std.ffi.CStr,
+        mut value: i64,
+        mut error: Error,
+    ) -> u8 = "AdbcDatabaseGetOptionInt"
+    fn database_set_option_double(
+        mut database: Database,
+        key: std.ffi.CStr,
+        value: f64,
+        mut error: Error,
+    ) -> u8 = "AdbcDatabaseSetOptionDouble"
+    fn database_get_option_double(
+        mut database: Database,
+        key: std.ffi.CStr,
+        mut value: f64,
+        mut error: Error,
+    ) -> u8 = "AdbcDatabaseGetOptionDouble"
+    fn database_set_option_bytes(
+        mut database: Database,
+        key: std.ffi.CStr,
+        value: [u8],
+        mut error: Error,
+    ) -> u8 = "AdbcDatabaseSetOptionBytes"
+    fn database_get_option_bytes(
+        mut database: Database,
+        key: std.ffi.CStr,
+        mut value: [u8],
+        mut length: u64,
+        mut error: Error,
+    ) -> u8 = "blood_adbc_database_get_option_bytes"
+
+    fn connection_new(mut connection: Connection, mut error: Error) -> u8 = "AdbcConnectionNew"
+    fn connection_init(
+        mut connection: Connection,
+        mut database: Database,
+        mut error: Error,
+    ) -> u8 = "AdbcConnectionInit"
+    fn connection_release(mut connection: Connection, mut error: Error) -> u8 = "AdbcConnectionRelease"
+    fn connection_set_option(
+        mut connection: Connection,
+        key: std.ffi.CStr,
+        value: std.ffi.CStr,
+        mut error: Error,
+    ) -> u8 = "AdbcConnectionSetOption"
+    fn connection_get_option(
+        mut connection: Connection,
+        key: std.ffi.CStr,
+        mut value: [u8],
+        mut length: u64,
+        mut error: Error,
+    ) -> u8 = "blood_adbc_connection_get_option"
+    fn connection_set_option_int(
+        mut connection: Connection,
+        key: std.ffi.CStr,
+        value: i64,
+        mut error: Error,
+    ) -> u8 = "AdbcConnectionSetOptionInt"
+    fn connection_get_option_int(
+        mut connection: Connection,
+        key: std.ffi.CStr,
+        mut value: i64,
+        mut error: Error,
+    ) -> u8 = "AdbcConnectionGetOptionInt"
+    fn connection_set_option_double(
+        mut connection: Connection,
+        key: std.ffi.CStr,
+        value: f64,
+        mut error: Error,
+    ) -> u8 = "AdbcConnectionSetOptionDouble"
+    fn connection_get_option_double(
+        mut connection: Connection,
+        key: std.ffi.CStr,
+        mut value: f64,
+        mut error: Error,
+    ) -> u8 = "AdbcConnectionGetOptionDouble"
+    fn connection_set_option_bytes(
+        mut connection: Connection,
+        key: std.ffi.CStr,
+        value: [u8],
+        mut error: Error,
+    ) -> u8 = "AdbcConnectionSetOptionBytes"
+    fn connection_get_option_bytes(
+        mut connection: Connection,
+        key: std.ffi.CStr,
+        mut value: [u8],
+        mut length: u64,
+        mut error: Error,
+    ) -> u8 = "blood_adbc_connection_get_option_bytes"
+    fn connection_cancel(mut connection: Connection, mut error: Error) -> u8 = "AdbcConnectionCancel"
+    fn connection_commit(mut connection: Connection, mut error: Error) -> u8 = "AdbcConnectionCommit"
+    fn connection_rollback(mut connection: Connection, mut error: Error) -> u8 = "AdbcConnectionRollback"
+    priv fn info(
+        mut connection: Connection,
+        all: bool,
+        codes: [u32],
+        mut stream: Stream,
+        mut error: Error,
+    ) -> u8 = "blood_adbc_info"
+    fn connection_get_table_types(
+        mut connection: Connection,
+        mut stream: Stream,
+        mut error: Error,
+    ) -> u8 = "AdbcConnectionGetTableTypes"
+    fn connection_get_table_schema(
+        mut connection: Connection,
+        catalog: Option<std.ffi.CStr>,
+        db_schema: Option<std.ffi.CStr>,
+        table: std.ffi.CStr,
+        mut schema: Schema,
+        mut error: Error,
+    ) -> u8 = "AdbcConnectionGetTableSchema"
+    fn connection_get_statistic_names(
+        mut connection: Connection,
+        mut stream: Stream,
+        mut error: Error,
+    ) -> u8 = "AdbcConnectionGetStatisticNames"
+    fn connection_get_statistics(
+        mut connection: Connection,
+        catalog: Option<std.ffi.CStr>,
+        db_schema: Option<std.ffi.CStr>,
+        table: Option<std.ffi.CStr>,
+        approximate: u8,
+        mut stream: Stream,
+        mut error: Error,
+    ) -> u8 = "AdbcConnectionGetStatistics"
+    fn connection_read_partition(
+        mut connection: Connection,
+        partition: [u8],
+        mut stream: Stream,
+        mut error: Error,
+    ) -> u8 = "AdbcConnectionReadPartition"
+
+    fn statement_new(
+        mut connection: Connection,
+        mut statement: Statement,
+        mut error: Error,
+    ) -> u8 = "AdbcStatementNew"
+    fn statement_release(mut statement: Statement, mut error: Error) -> u8 = "AdbcStatementRelease"
+    fn statement_set_option(
+        mut statement: Statement,
+        key: std.ffi.CStr,
+        value: std.ffi.CStr,
+        mut error: Error,
+    ) -> u8 = "AdbcStatementSetOption"
+    fn statement_get_option(
+        mut statement: Statement,
+        key: std.ffi.CStr,
+        mut value: [u8],
+        mut length: u64,
+        mut error: Error,
+    ) -> u8 = "blood_adbc_statement_get_option"
+    fn statement_set_option_int(
+        mut statement: Statement,
+        key: std.ffi.CStr,
+        value: i64,
+        mut error: Error,
+    ) -> u8 = "AdbcStatementSetOptionInt"
+    fn statement_get_option_int(
+        mut statement: Statement,
+        key: std.ffi.CStr,
+        mut value: i64,
+        mut error: Error,
+    ) -> u8 = "AdbcStatementGetOptionInt"
+    fn statement_set_option_double(
+        mut statement: Statement,
+        key: std.ffi.CStr,
+        value: f64,
+        mut error: Error,
+    ) -> u8 = "AdbcStatementSetOptionDouble"
+    fn statement_get_option_double(
+        mut statement: Statement,
+        key: std.ffi.CStr,
+        mut value: f64,
+        mut error: Error,
+    ) -> u8 = "AdbcStatementGetOptionDouble"
+    fn statement_set_option_bytes(
+        mut statement: Statement,
+        key: std.ffi.CStr,
+        value: [u8],
+        mut error: Error,
+    ) -> u8 = "AdbcStatementSetOptionBytes"
+    fn statement_get_option_bytes(
+        mut statement: Statement,
+        key: std.ffi.CStr,
+        mut value: [u8],
+        mut length: u64,
+        mut error: Error,
+    ) -> u8 = "blood_adbc_statement_get_option_bytes"
+    fn statement_cancel(mut statement: Statement, mut error: Error) -> u8 = "AdbcStatementCancel"
+    fn statement_set_sql_query(
+        mut statement: Statement,
+        sql: std.ffi.CStr,
+        mut error: Error,
+    ) -> u8 = "AdbcStatementSetSqlQuery"
+    fn statement_set_substrait_plan(
+        mut statement: Statement,
+        plan: [u8],
+        mut error: Error,
+    ) -> u8 = "AdbcStatementSetSubstraitPlan"
+    fn statement_prepare(mut statement: Statement, mut error: Error) -> u8 = "AdbcStatementPrepare"
+    fn statement_bind(
+        mut statement: Statement,
+        mut array: Array,
+        mut schema: Schema,
+        mut error: Error,
+    ) -> u8 = "AdbcStatementBind"
+    fn statement_bind_stream(
+        mut statement: Statement,
+        mut stream: Stream,
+        mut error: Error,
+    ) -> u8 = "AdbcStatementBindStream"
+    fn statement_get_parameter_schema(
+        mut statement: Statement,
+        mut schema: Schema,
+        mut error: Error,
+    ) -> u8 = "AdbcStatementGetParameterSchema"
+    fn statement_execute_schema(
+        mut statement: Statement,
+        mut schema: Schema,
+        mut error: Error,
+    ) -> u8 = "AdbcStatementExecuteSchema"
+    fn statement_execute_query(
+        mut statement: Statement,
+        mut stream: Stream,
+        mut rows: i64,
+        mut error: Error,
+    ) -> u8 = "AdbcStatementExecuteQuery"
+    fn statement_execute_partitions(
+        mut statement: Statement,
+        mut schema: Schema,
+        mut partitions: Partitions,
+        mut rows: i64,
+        mut error: Error,
+    ) -> u8 = "AdbcStatementExecutePartitions"
+
+    fn execute_update(
+        mut statement: Statement,
+        mut rows: i64,
+        mut error: Error,
+    ) -> u8 = "blood_adbc_update"
+    priv fn objects(
+        mut connection: Connection,
+        depth: i32,
+        catalog: Option<std.ffi.CStr>,
+        db_schema: Option<std.ffi.CStr>,
+        table: Option<std.ffi.CStr>,
+        filter: bool,
+        names: [u8],
+        column: Option<std.ffi.CStr>,
+        mut stream: Stream,
+        mut error: Error,
+    ) -> u8 = "blood_adbc_objects"
+    fn get_schema(mut stream: Stream, mut schema: Schema) -> i32 = "blood_adbc_schema"
+    fn get_next(mut stream: Stream, mut array: Array) -> i32 = "blood_adbc_next"
+    fn error_message(error: Error, mut dst: [u8]) -> u64 = "blood_adbc_error"
+    fn stream_error(mut stream: Stream, mut dst: [u8]) -> u64 = "blood_adbc_stream_error"
+    fn release_schema(mut value: Schema) = "blood_adbc_release_schema"
+    fn release_array(mut value: Array) = "blood_adbc_release_array"
+    fn release_stream(mut value: Stream) = "blood_adbc_release_stream"
+    fn release_error(mut value: Error) = "blood_adbc_release_error"
+    fn release_partitions(mut value: Partitions) = "blood_adbc_release_partitions"
+    fn partition(parts: Partitions, index: u64, mut dst: [u8]) -> u64 = "blood_adbc_partition"
+    priv fn field(schema: Schema, index: u64, format: bool, mut dst: [u8]) -> u64 = "blood_adbc_field"
+    priv fn init_schema(mut schema: Schema, count: u64) -> i32 = "blood_adbc_init_schema"
+    priv fn set_field(
+        mut schema: Schema,
+        index: u64,
+        name: [u8],
+        format: std.ffi.CStr,
+        nullable: bool,
+    ) -> i32 = "blood_adbc_set_field"
+    priv fn init_array(mut batch: Array, schema: Schema, rows: u64) -> i32 = "blood_adbc_init_array"
+    priv fn set_column(
+        mut batch: Array,
+        index: u64,
+        null_count: u64,
+        validity: [u8],
+        values: [u8],
+        data: [u8],
+    ) -> i32 = "blood_adbc_set_column"
+    priv fn finish(mut batch: Array) -> i32 = "blood_adbc_finish"
+    priv fn validate(schema: Schema, batch: Array) -> bool = "blood_adbc_validate"
+    priv fn nullable(schema: Schema, index: u64) -> bool = "blood_adbc_nullable"
+    priv fn detail_count(error: Error) -> i32 = "AdbcErrorGetDetailCount"
+    priv fn detail(error: Error, index: i32, key: bool, mut dst: [u8]) -> u64 = "blood_adbc_detail"
+    priv fn stream_diagnostic(mut stream: Stream, mut status: u8, mut borrowed: Error) -> bool = "blood_adbc_stream_diagnostic"
+    priv fn column(
+        schema: Schema,
+        batch: Array,
+        i: u64,
+        part: i32,
+        mut dst: [u8],
+    ) -> u64 = "blood_adbc_column"
+}
+
+/// None requests all codes. Some([]) requests no codes.
+pub fn Connection.get_info(
+    mut connection: Connection,
+    codes: Option<Vec<u32>>,
+    mut stream: Stream,
+    mut error: Error,
+) -> u8 needs { Manager } {
+    match codes {
+        .None => Manager.info(mut connection, true, [], mut stream, mut error)
+        .Some(values) => Manager.info(mut connection, false, values, mut stream, mut error)
+    }
+}
+
+pub fn Connection.get_objects(
+    mut connection: Connection,
+    depth: i32,
+    catalog: Option<std.ffi.CStr>,
+    db_schema: Option<std.ffi.CStr>,
+    table: Option<std.ffi.CStr>,
+    table_types: Option<Vec<str>>,
+    column: Option<std.ffi.CStr>,
+    mut stream: Stream,
+    mut error: Error,
+) -> u8 needs { Manager } {
+    let names = Vec.new<u8>()
+    if table_types is .Some(types) {
+        for name in types {
+            for byte in std.bytes.of_str(name).view_of() {
+                if byte == 0 { return INVALID_ARGUMENT }
+                names.push(byte)
+            }
+            names.push(0)
+        }
+    }
+    Manager.objects(
+        mut connection, depth, catalog, db_schema, table, table_types is .Some(_),
+        names, column, mut stream, mut error,
+    )
+}
+
+pub struct Detail {
+    pub key: Vec<u8>
+    pub value: Vec<u8>
+}
+
+pub struct Diagnostic {
+    pub status: u8
+    pub message: Vec<u8>
+    pub vendor_code: i32
+    pub sqlstate: Vec<u8>
+    pub details: Vec<Detail>
+}
+
+pub fn Error.sqlstate(error: Error) -> Vec<u8> {
+    let bytes = Vec.new<u8>()
+    bytes.push_u32_le(error.state_low)
+    bytes.push(error.state_high)
+    move bytes
+}
+
+priv fn detail_bytes(error: Error, index: i32, key: bool) -> Vec<u8> needs { Manager } fails { arrow.Error } {
+    let empty = Vec.new<u8>()
+    let n = Manager.detail(error, index, key, mut empty.view_of_mut())
+    if n > std.i64.MAX.to_u64() { fail arrow.Error.InvalidBuffer }
+    let bytes = std.Vec.zeroed_u8(n)
+    if Manager.detail(error, index, key, mut bytes.view_of_mut()) != n { fail arrow.Error.InvalidBuffer }
+    move bytes
+}
+
+pub fn Error.diagnostic(error: Error, status: u8) -> Diagnostic needs { Manager } fails { arrow.Error } {
+    let empty = Vec.new<u8>()
+    let n = Manager.error_message(error, mut empty.view_of_mut())
+    if n == std.u64.MAX { fail arrow.Error.InvalidBuffer }
+    let message = std.Vec.zeroed_u8(n)
+    if Manager.error_message(error, mut message.view_of_mut()) != n { fail arrow.Error.InvalidBuffer }
+    let details = Vec.new<Detail>()
+    let count = Manager.detail_count(error)
+    if count < 0 { fail arrow.Error.InvalidBuffer }
+    for i in 0..count.to_u64() {
+        details.push(Detail {
+            key: detail_bytes(error, i.to_i32(), true)?
+            value: detail_bytes(error, i.to_i32(), false)?
+        })
+    }
+    Diagnostic {
+        status
+        message: move message
+        vendor_code: error.vendor_code
+        sqlstate: error.sqlstate()
+        details: move details
+    }
+}
+
+/// Snapshot the borrowed driver error before any further stream operation.
+pub fn Stream.diagnostic(mut stream: Stream) -> Option<Diagnostic> needs { Manager } fails { arrow.Error } {
+    let borrowed = Error.empty()
+    let status = UNKNOWN
+    if Manager.stream_diagnostic(mut stream, mut status, mut borrowed) {
+        return .Some(borrowed.diagnostic(status)?)
+    }
+    let empty = Vec.new<u8>()
+    let n = Manager.stream_error(mut stream, mut empty.view_of_mut())
+    if n == 0 { return .None }
+    if n == std.u64.MAX { fail arrow.Error.InvalidBuffer }
+    let message = std.Vec.zeroed_u8(n)
+    if Manager.stream_error(mut stream, mut message.view_of_mut()) != n { fail arrow.Error.InvalidBuffer }
+    .Some(Diagnostic {
+        status
+        message: move message
+        vendor_code: 0
+        sqlstate: std.Vec.zeroed_u8(5)
+        details: []
+    })
+}
+
+priv const VALIDITY: i32 = 0
+priv const VALUES: i32 = 1
+priv const DATA: i32 = 2
+
+priv fn column_bytes(schema: Schema, batch: Array, i: u64, part: i32) -> Vec<u8> needs { Manager } fails { arrow.Error } {
+    let empty = std.Vec.zeroed_u8(0)
+    let n = Manager.column(schema, batch, i, part, mut empty.slice_mut(0, 0))
+    if n == std.u64.MAX { fail arrow.Error.InvalidBatch }
+    let bytes = std.Vec.zeroed_u8(n)
+    if n > 0 && Manager.column(schema, batch, i, part, mut bytes.slice_mut(0, n)) != n {
+        fail arrow.Error.InvalidBuffer
+    }
+    move bytes
+}
+
+priv fn field_text(schema: Schema, i: u64, format: bool) -> str needs { Manager } fails { arrow.Error } {
+    let empty = std.Vec.zeroed_u8(0)
+    let n = Manager.field(schema, i, format, mut empty.slice_mut(0, 0))
+    if n == std.u64.MAX { fail arrow.Error.OutOfBounds }
+    let bytes = std.Vec.zeroed_u8(n)
+    if Manager.field(schema, i, format, mut bytes.slice_mut(0, n)) != n {
+        fail arrow.Error.InvalidSchema
+    }
+    try {
+        std.bytes.to_str(bytes.view_of())?
+    } catch {
+        std.Malformed => fail arrow.Error.InvalidUtf8
+    }
+}
+
+pub fn Schema.field_name(schema: Schema, i: u64) -> str needs { Manager } fails { arrow.Error } {
+    field_text(schema, i, false)?
+}
+
+pub fn Schema.field_format(schema: Schema, i: u64) -> str needs { Manager } fails { arrow.Error } {
+    field_text(schema, i, true)?
+}
+
+priv fn primitive_type(format: str) -> arrow.DataType fails { arrow.Error } {
+    match format {
+        "c" => .Int8
+        "C" => .UInt8
+        "s" => .Int16
+        "S" => .UInt16
+        "i" => .Int32
+        "I" => .UInt32
+        "l" => .Int64
+        "L" => .UInt64
+        "f" => .Float32
+        "g" => .Float64
+        _ => fail arrow.Error.UnsupportedType
+    }
+}
+
+priv fn read_column(schema: Schema, batch: Array, i: u64, len: u64) -> arrow.Array needs { Manager } fails { arrow.Error }
+requires i < schema.n_children.to_u64() {
+    let format = schema.field_format(i)?
+    if format == "n" { return .Null(arrow.NullArray.new(len)) }
+    let bits = column_bytes(schema, batch, i, VALIDITY)?
+    let nulls = if bits.len() == 0 { arrow.NullBuffer.none(len) } else {
+        arrow.NullBuffer.from_buffer(arrow.Buffer.from_bytes(std.bytes.Bytes.from_vec(move bits)), 0, len)?
+    }
+    let kind: arrow.BinaryKind = match format {
+        "u" => .Utf8
+        "U" => .LargeUtf8
+        "z" => .Binary
+        "Z" => .LargeBinary
+        _ => {
+            let dt: arrow.DataType = if format == "b" { .Boolean } else { primitive_type(format)? }
+            let values = arrow.Buffer.from_bytes(std.bytes.Bytes.from_vec(column_bytes(schema, batch, i, VALUES)?))
+            if format == "b" {
+                return .Boolean(arrow.BooleanArray.from_parts(move values, move nulls, 0, len)?)
+            }
+            return .Primitive(arrow.PrimitiveArray.from_parts(move dt, move values, move nulls, 0, len)?)
+        }
+    }
+    let offsets = arrow.Buffer.from_bytes(std.bytes.Bytes.from_vec(column_bytes(schema, batch, i, VALUES)?))
+    let data = arrow.Buffer.from_bytes(std.bytes.Bytes.from_vec(column_bytes(schema, batch, i, DATA)?))
+    .Binary(arrow.BinaryArray.from_parts(kind, move offsets, move data, move nulls, 0, len)?)
+}
+
+/// Copy a C Data record batch into owned Blood Arrow buffers.
+priv fn import_batch(schema: Schema, batch: Array) -> arrow.RecordBatch needs { Manager } fails { arrow.Error } {
+    if !Manager.validate(schema, batch) {
+        fail arrow.Error.InvalidBatch
+    }
+    let len = batch.length.to_u64()
+    let fields = Vec.new<arrow.Field>()
+    let columns = Vec.new<arrow.Array>()
+    for i in 0..schema.n_children.to_u64() {
+        let name = schema.field_name(i)?
+        let nullable = Manager.nullable(schema, i)
+        let col = read_column(schema, batch, i, len)?
+        fields.push(arrow.Field.new(name, col.data_type(), nullable))
+        columns.push(move col)
+    }
+    arrow.RecordBatch.with_row_count(arrow.Schema.new(move fields), move columns, len)?
+}
+
+@derive(Copy, Eq, Show)
+pub enum StreamError {
+    GetSchema(i32)
+    GetNext(i32)
+}
+
+/// Read one owned record batch, releasing both temporary C Data objects on exit.
+/// On a callback error, call stream.diagnostic() before using the stream again.
+pub fn Stream.next(mut stream: Stream) -> Option<arrow.RecordBatch> needs { Manager } fails { StreamError, arrow.Error } {
+    let schema = Schema.empty()
+    let status = Manager.get_schema(mut stream, mut schema)
+    if status != 0 { fail StreamError.GetSchema(status) }
+    defer Manager.release_schema(mut schema)
+    let batch = Array.empty()
+    let code = Manager.get_next(mut stream, mut batch)
+    if code != 0 { fail StreamError.GetNext(code) }
+    if batch.is_end() { return .None }
+    defer Manager.release_array(mut batch)
+    .Some(import_batch(schema, batch)?)
+}
+
+priv fn c_format(dt: arrow.DataType) -> std.ffi.CStr fails { arrow.Error } {
+    match dt {
+        .Null => c"n"
+        .Boolean => c"b"
+        .Int8 => c"c"
+        .UInt8 => c"C"
+        .Int16 => c"s"
+        .UInt16 => c"S"
+        .Int32 => c"i"
+        .UInt32 => c"I"
+        .Int64 => c"l"
+        .UInt64 => c"L"
+        .Float32 => c"f"
+        .Float64 => c"g"
+        .Utf8 => c"u"
+        .LargeUtf8 => c"U"
+        .Binary => c"z"
+        .LargeBinary => c"Z"
+        _ => fail arrow.Error.UnsupportedType
+    }
+}
+
+/// Bind an owned copy so the caller can reuse the Blood batch immediately.
+pub fn Statement.bind_batch(
+    mut statement: Statement,
+    source: arrow.RecordBatch,
+    mut error: Error,
+) -> u8 needs { Manager } fails { arrow.Error } {
+    let schema = Schema.empty()
+    let batch = Array.empty()
+    export_batch(source, mut schema, mut batch)?
+    defer Manager.release_schema(mut schema)
+    defer Manager.release_array(mut batch)
+    Manager.statement_bind(mut statement, mut batch, mut schema, mut error)
+}
+
+priv fn export_batch(source: arrow.RecordBatch, mut schema: Schema, mut batch: Array) needs { Manager } fails { arrow.Error } {
+    errdefer Manager.release_schema(mut schema)
+    errdefer Manager.release_array(mut batch)
+    if Manager.init_schema(mut schema, source.num_columns()) != 0 { fail arrow.Error.InvalidSchema }
+    for i in 0..source.num_columns() {
+        let name = std.bytes.of_str(source.schema().fields[i].name)
+        let format = c_format(source.schema().fields[i].data_type)?
+        let nullable = source.schema().fields[i].nullable
+        if Manager.set_field(mut schema, i, name.view_of(), format, nullable) != 0 {
+            fail arrow.Error.InvalidSchema
+        }
+    }
+    if Manager.init_array(mut batch, schema, source.num_rows()) != 0 { fail arrow.Error.InvalidBatch }
+    for i in 0..source.num_columns() {
+        // Compact slices so offsets and validity bitmaps start at zero.
+        let col = source.column(i).slice(0, source.num_rows())?
+        let n = col.null_count()
+        let status = match col {
+            .Null(_) => Manager.set_column(mut batch, i, n, [], [], [])
+            .Primitive(p) => Manager.set_column(mut batch, i, n, p.nulls_view().raw_bytes(), p.raw_values(), [])
+            .Boolean(b) => Manager.set_column(mut batch, i, n, b.nulls_view().raw_bytes(), b.values_bytes(), [])
+            .Binary(b) => Manager.set_column(mut batch, i, n, b.nulls_view().raw_bytes(), b.offsets_bytes(), b.data_bytes())
+            _ => fail arrow.Error.UnsupportedType
+        }
+        if status != 0 { fail arrow.Error.InvalidBuffer }
+    }
+    if Manager.finish(mut batch) != 0 { fail arrow.Error.InvalidBatch }
+}

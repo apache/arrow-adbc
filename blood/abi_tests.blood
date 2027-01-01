@@ -1,0 +1,64 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+namespace adbc
+
+test "C ABI layouts and status codes" {
+    assert std.mem.size_of<Database>() == 16
+    assert std.mem.align_of<Database>() == 8
+
+    assert std.mem.size_of<Connection>() == 16
+    assert std.mem.align_of<Connection>() == 8
+
+    assert std.mem.size_of<Statement>() == 16
+    assert std.mem.align_of<Statement>() == 8
+
+    assert std.mem.size_of<Error>() == 48
+    assert std.mem.align_of<Error>() == 8
+
+    assert std.mem.size_of<Partitions>() == 40
+    assert std.mem.align_of<Partitions>() == 8
+
+    assert std.mem.size_of<Schema>() == 72
+    assert std.mem.align_of<Schema>() == 8
+
+    assert std.mem.size_of<Array>() == 80
+    assert std.mem.align_of<Array>() == 8
+
+    assert std.mem.size_of<Stream>() == 40
+    assert std.mem.align_of<Stream>() == 8
+
+    assert OK == 0
+    assert UNKNOWN == 1
+    assert NOT_IMPLEMENTED == 2
+    assert NOT_FOUND == 3
+    assert ALREADY_EXISTS == 4
+    assert INVALID_ARGUMENT == 5
+    assert INVALID_STATE == 6
+    assert INVALID_DATA == 7
+    assert INTEGRITY == 8
+    assert INTERNAL == 9
+    assert IO == 10
+    assert CANCELLED == 11
+    assert TIMEOUT == 12
+    assert UNAUTHENTICATED == 13
+    assert UNAUTHORIZED == 14
+    let error = Error.empty()
+    assert error.vendor_code() == std.i32.MIN
+    assert error.sqlstate() == [0, 0, 0, 0, 0]
+    provide { Manager } { Manager.release_error(mut error) }
+}

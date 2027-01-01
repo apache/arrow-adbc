@@ -1,0 +1,164 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+namespace adbc
+
+priv fn round_trip(source: arrow.RecordBatch, start: u64, length: u64) -> arrow.RecordBatch needs { Manager } fails { arrow.Error } {
+    let schema = Schema.empty()
+    let batch = Array.empty()
+    export_batch(source, mut schema, mut batch)?
+    defer Manager.release_schema(mut schema)
+    defer Manager.release_array(mut batch)
+    batch.offset = start.to_i64()
+    batch.length = length.to_i64()
+    import_batch(schema, batch)?
+}
+
+priv fn check_columns(expected: arrow.RecordBatch, actual: arrow.RecordBatch) needs { std.test.Asserts } {
+    assert actual.num_rows() == expected.num_rows()
+    assert actual.num_columns() == expected.num_columns()
+    for i in 0..expected.num_columns() {
+        let left = expected.schema().fields[i]
+        let right = actual.schema().fields[i]
+        assert left.name == right.name
+        assert left.nullable == right.nullable
+        assert left.data_type == right.data_type
+        let a = expected.column(i)
+        let b = actual.column(i)
+        for j in 0..expected.num_rows() {
+            assert a.is_valid(j) == b.is_valid(j)
+            if a.is_valid(j) {
+                match (a, b) {
+                    (.Boolean(x), .Boolean(y)) => { assert x.value(j) == y.value(j) }
+                    (.Binary(x), .Binary(y)) => { assert x.bytes_at(j) == y.bytes_at(j) }
+                    (.Primitive(x), .Primitive(y)) => {
+                        let width = x.raw_values().len() / expected.num_rows()
+                        for k in 0..width {
+                            let pos = j * width + k
+                            assert x.raw_values()[pos] == y.raw_values()[pos]
+                        }
+                    }
+                    _ => { assert false }
+                }
+            }
+        }
+    }
+}
+
+priv fn buffer(move bytes: Vec<u8>) -> arrow.Buffer {
+    arrow.Buffer.from_bytes(std.bytes.Bytes.from_vec(move bytes))
+}
+
+test "flat matrix preserves slices and floating point bits" (seed: u64) {
+    provide { Manager } {
+        let fields = Vec.new<arrow.Field>()
+        let columns = Vec.new<arrow.Array>()
+        let kinds: Vec<arrow.DataType> = [.Int8, .UInt8, .Int16, .UInt16, .Int32, .UInt32, .Int64, .UInt64, .Float32, .Float64]
+        let widths: Vec<u64> = [1, 1, 2, 2, 4, 4, 8, 8, 4, 8]
+        for i in 0..kinds.len() {
+            let bytes = Vec.new<u8>()
+            for j in 0..18 {
+                for k in 0..widths[i] {
+                    let value: u8 = if j == 0 { 0 } else if j == 1 { 255 } else if j == 2 || j == 3 {
+                        if k + 1 == widths[i] { 127 } else if k + 2 == widths[i] {
+                            if widths[i] == 4 { 128 } else { 240 }
+                        } else if j == 3 && k == 0 { 1 } else { 0 }
+                    } else { ((seed % 256 + j * 13 + k) % 256).to_u8() }
+                    bytes.push(value)
+                }
+            }
+            fields.push(arrow.Field.new("number", kinds[i].clone(), false))
+            columns.push(.Primitive(arrow.PrimitiveArray.from_parts(kinds[i].clone(), buffer(move bytes), arrow.NullBuffer.none(18), 0, 18)?))
+        }
+        let binaries: Vec<arrow.BinaryKind> = [.Utf8, .LargeUtf8, .Binary, .LargeBinary]
+        for kind in binaries {
+            let offsets = Vec.new<u8>()
+            let data = Vec.new<u8>()
+            for j in 0..19 {
+                if kind == .LargeBinary || kind == .LargeUtf8 {
+                    offsets.push_u64_le(data.len())
+                } else {
+                    offsets.push_u32_le(data.len().to_u32())
+                }
+                if j % 2 == 0 && j < 18 {
+                    data.push_bytes("é")
+                    data.push(0)
+                }
+            }
+            let col = arrow.Array.Binary(arrow.BinaryArray.from_parts(kind, buffer(move offsets), buffer(move data), arrow.NullBuffer.none(18), 0, 18)?)
+            fields.push(arrow.Field.new("bytes", col.data_type(), true))
+            columns.push(move col)
+        }
+        fields.push(arrow.Field.new("missing", .Null, true))
+        columns.push(.Null(arrow.NullArray.new(18)))
+        fields.push(arrow.Field.new("flag", .Boolean, true))
+        let nulls = arrow.NullBuffer.from_buffer(buffer([170, 85, 3]), 0, 18)?
+        columns.push(.Boolean(arrow.BooleanArray.from_parts(buffer([99, 195, 1]), move nulls, 0, 18)?))
+        let source = arrow.RecordBatch.new(arrow.Schema.new(move fields), move columns)?
+        let starts: Vec<u64> = [0, 1, 7, 8, 9, 16, 17, 18]
+        for start in starts {
+            let length = 18 - start
+            let expected = source.slice(start, length)?
+            check_columns(expected, round_trip(source, start, length)?)
+            check_columns(expected, round_trip(expected, 0, length)?)
+        }
+    }
+}
+
+test "empty schema retains its row count" {
+    provide { Manager } {
+        let source = arrow.RecordBatch.with_row_count(arrow.Schema.new([]), [], 7)?
+        assert round_trip(source, 0, 7)?.num_rows() == 7
+        assert round_trip(source, 7, 0)?.num_rows() == 0
+    }
+}
+
+test "SQLSTATE preserves all five bytes" (seed: u64) {
+    provide { Manager } {
+        let initial = Error.empty()
+        Manager.release_error(mut initial)
+        assert initial.vendor_code() == std.i32.MIN
+    }
+    verify.property(seed: seed, trials: 16) { mut tape =>
+        let error = Error.empty()
+        error.state_low = tape.draw<u32>()
+        error.state_high = tape.draw<u8>()
+        let state = error.sqlstate()
+        state.len() == 5 && state[0] == (error.state_low % 256).to_u8() && state[4] == error.state_high
+    }
+}
+
+test "partial schema export unwinds on embedded NUL" {
+    provide { Manager } {
+        let source = arrow.RecordBatch.new(
+            arrow.Schema.new([arrow.Field.new("x", .Int64, false), arrow.Field.new("a\0b", .Int64, true)]),
+            [arrow.Array.from_i64s([42]), arrow.Array.from_i64_options([.None])],
+        )?
+        let schema = Schema.empty()
+        let batch = Array.empty()
+        let rejected = try {
+            export_batch(source, mut schema, mut batch)?
+            false
+        } catch {
+            arrow.Error.InvalidSchema => true
+            _ => ?
+        }
+        assert rejected
+        assert schema.release == 0
+        assert batch.is_end()
+    }
+}
