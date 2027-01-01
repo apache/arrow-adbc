@@ -25,6 +25,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -500,6 +501,128 @@ TEST_F(PostgresConnectionTest, GetInfoMetadata) {
     }
   }
   ASSERT_THAT(seen, ::testing::UnorderedElementsAreArray(info));
+}
+
+TEST_F(PostgresConnectionTest, GetObjectsColumnMetadata) {
+  ASSERT_THAT(AdbcConnectionNew(&connection, &error), IsOkStatus(&error));
+  ASSERT_THAT(AdbcConnectionInit(&connection, &database, &error), IsOkStatus(&error));
+  ASSERT_THAT(AdbcConnectionSetOption(&connection, ADBC_CONNECTION_OPTION_AUTOCOMMIT,
+                                      ADBC_OPTION_VALUE_DISABLED, &error),
+              IsOkStatus(&error));
+  Handle<AdbcStatement> stmt;
+  ASSERT_THAT(AdbcStatementNew(&connection, &stmt.value, &error), IsOkStatus(&error));
+  for (const char* sql :
+       {"CREATE DOMAIN adbc_price AS numeric(12,2)",
+        "CREATE DOMAIN adbc_ids AS integer[]", "CREATE TYPE adbc_color AS ENUM ('red')",
+        "CREATE TYPE adbc_pair AS (x int, y int)",
+        R"sql(CREATE TABLE adbc_metadata (
+       i integer, f real, d double precision, n numeric, v varchar(10), b bytea,
+       dt date, tm time(0), tz timetz(1), ts timestamp(3), tzt timestamptz(6),
+       iv interval, ym interval year to month, ds interval day to second(3),
+       a numeric(7,2)[], price adbc_price, color adbc_color, pair adbc_pair,
+       pt point, j jsonb, u uuid, flag boolean, doc xml,
+       plain integer[], wrapped adbc_ids))sql"}) {
+    ASSERT_THAT(AdbcStatementSetSqlQuery(&stmt.value, sql, &error), IsOkStatus(&error));
+    ASSERT_THAT(AdbcStatementExecuteQuery(&stmt.value, nullptr, nullptr, &error),
+                IsOkStatus(&error));
+  }
+  std::optional<int> domain_oid;
+  {
+    adbc_validation::StreamReader reader;
+    ASSERT_THAT(AdbcStatementSetSqlQuery(
+                    &stmt.value, "SELECT 'adbc_ids'::regtype::oid::bigint", &error),
+                IsOkStatus(&error));
+    ASSERT_THAT(
+        AdbcStatementExecuteQuery(&stmt.value, &reader.stream.value, nullptr, &error),
+        IsOkStatus(&error));
+    ASSERT_NO_FATAL_FAILURE(reader.GetSchema());
+    ASSERT_NO_FATAL_FAILURE(reader.Next());
+    ASSERT_NE(reader.array->release, nullptr);
+    ASSERT_EQ(reader.array->length, 1);
+    const auto oid = ArrowArrayViewGetIntUnsafe(reader.array_view->children[0], 0);
+    if (oid <= INT16_MAX) domain_oid = static_cast<int>(oid);
+  }
+  struct Expected {
+    int type;
+    int size;
+    std::optional<int> scale;
+    std::optional<int> sub;
+  };
+  // Type and subcode are literal Flight SQL XdbcDataType and XdbcDatetimeSubcode
+  // values so this test checks the driver's enum values independently.
+  // https://github.com/apache/arrow/blob/main/format/FlightSql.proto
+  // Provisional codes: https://github.com/apache/arrow/pull/56274
+  //
+  // Sizes follow pgJDBC TypeInfoCache.getPrecision() and getDisplaySize()
+  // with the default unknown length (INT32_MAX).
+  // https://github.com/pgjdbc/pgjdbc/blob/master/pgjdbc/src/main/java/org/postgresql/jdbc/TypeInfoCache.java
+  // Scale is zero for integers and otherwise reflects numeric scale or fractional
+  // second precision. Unlike pgJDBC, we return null for floating-point types
+  // and when scale does not apply, including arrays and year-to-month intervals.
+  const std::vector<Expected> expected = {
+      {4, 10, 0, std::nullopt},                       // i integer
+      {7, 8, std::nullopt, std::nullopt},             // f real
+      {8, 17, std::nullopt, std::nullopt},            // d double precision
+      {2, 0, std::nullopt, std::nullopt},             // n numeric
+      {12, 10, std::nullopt, std::nullopt},           // v varchar(10)
+      {-3, INT32_MAX, std::nullopt, std::nullopt},    // b bytea
+      {9, 13, std::nullopt, 1},                       // dt date
+      {9, 8, 0, 2},                                   // tm time(0)
+      {9, 17, 1, 4},                                  // tz timetz(1)
+      {9, 26, 3, 3},                                  // ts timestamp(3)
+      {9, 35, 6, 5},                                  // tzt timestamptz(6)
+      {10, 49, 6, 0},                                 // iv interval
+      {10, 49, std::nullopt, 7},                      // ym interval year to month
+      {10, 49, 3, 10},                                // ds interval day to second(3)
+      {50, 7, std::nullopt, std::nullopt},            // a numeric(7,2)[]
+      {2, 12, 2, std::nullopt},                       // price adbc_price
+      {12, INT32_MAX, std::nullopt, std::nullopt},    // color adbc_color
+      {17, INT32_MAX, std::nullopt, std::nullopt},    // pair adbc_pair
+      {0, INT32_MAX, std::nullopt, std::nullopt},     // pt point
+      {2016, INT32_MAX, std::nullopt, std::nullopt},  // j jsonb
+      {-11, INT32_MAX, std::nullopt, std::nullopt},   // u uuid
+      {16, 1, std::nullopt, std::nullopt},            // flag boolean
+      {2009, INT32_MAX, std::nullopt, std::nullopt},  // doc xml
+      {50, 10, std::nullopt, std::nullopt},           // plain integer[]
+      {50, 10, std::nullopt, std::nullopt},           // wrapped adbc_ids
+  };
+  for (const char* filter : std::array<const char*, 2>{nullptr, "ts"}) {
+    adbc_validation::StreamReader reader;
+    ASSERT_THAT(AdbcConnectionGetObjects(&connection, ADBC_OBJECT_DEPTH_ALL, nullptr,
+                                         "public", "adbc_metadata", nullptr, filter,
+                                         &reader.stream.value, &error),
+                IsOkStatus(&error));
+    ASSERT_NO_FATAL_FAILURE(reader.GetSchema());
+    ASSERT_NO_FATAL_FAILURE(reader.Next());
+    ASSERT_NE(reader.array->release, nullptr);
+    adbc_validation::GetObjectsReader data(&reader.array_view.value);
+    ASSERT_NE(*data, nullptr);
+    ASSERT_EQ(data->xdbc_data_type_array->length, filter ? 1 : expected.size());
+    for (int64_t i = 0; i < data->xdbc_data_type_array->length; ++i) {
+      SCOPED_TRACE(i);
+      const auto& row = expected[filter ? 9 : i];
+      auto get = [i](ArrowArrayView* field) -> std::optional<int> {
+        if (ArrowArrayViewIsNull(field, i)) return std::nullopt;
+        return static_cast<int>(ArrowArrayViewGetIntUnsafe(field, i));
+      };
+      if (i == 0) {
+        EXPECT_EQ(get(data->xdbc_data_type_array), filter ? 1114 : 23);
+      }
+      const auto name = ArrowArrayViewGetStringUnsafe(data->column_name_array, i);
+      const std::string_view column(name.data, name.size_bytes);
+      if (column == "plain" || column == "wrapped") {
+        const auto type = ArrowArrayViewGetStringUnsafe(data->xdbc_type_name_array, i);
+        EXPECT_EQ(std::string_view(type.data, type.size_bytes),
+                  column == "plain" ? "_int4" : "adbc_ids");
+        EXPECT_EQ(get(data->xdbc_data_type_array), column == "plain" ? 1007 : domain_oid);
+      }
+      EXPECT_EQ(get(data->xdbc_sql_data_type_array), row.type);
+      EXPECT_EQ(get(data->xdbc_column_size_array), row.size);
+      EXPECT_EQ(get(data->xdbc_decimal_digits_array), row.scale);
+      EXPECT_EQ(get(data->xdbc_datetime_sub_array), row.sub);
+    }
+  }
+  ASSERT_THAT(AdbcConnectionRollback(&connection, &error), IsOkStatus(&error));
 }
 
 TEST_F(PostgresConnectionTest, GetObjectsGetCatalogs) {

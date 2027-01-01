@@ -97,3 +97,88 @@
 #define ADBC_INFO_SQL_STORED_FUNCTIONS_USING_CALL_SYNTAX_SUPPORTED 576
 #define ADBC_INFO_SQL_SUBSTRAIT_DIALECT 577
 #define ADBC_INFO_SQL_SUBSTRAIT_DIALECT_HASH 578
+
+#ifdef __cplusplus
+#include <cstdint>
+
+namespace adbc::driver {
+
+// Apache Arrow format/FlightSql.proto. Entries marked provisional come from
+// https://github.com/apache/arrow/pull/56274.
+enum class XdbcDataType : int16_t {
+  kUnknown = 0,
+  kChar = 1,
+  kNumeric = 2,
+  kDecimal = 3,
+  kInteger = 4,
+  kSmallint = 5,
+  kFloat = 6,
+  kReal = 7,
+  kDouble = 8,
+  kDatetime = 9,
+  kInterval = 10,
+  kVarchar = 12,
+  kBoolean = 16,   // Provisional
+  kStruct = 17,    // Provisional
+  kRow = 19,       // Provisional
+  kArray = 50,     // Provisional
+  kMultiset = 55,  // Provisional
+  kDate = 91,
+  kTime = 92,
+  kTimestamp = 93,
+  kXml = 2009,       // Provisional
+  kDecfloat = 2015,  // Provisional
+  kJson = 2016,      // Provisional
+  kLongvarchar = -1,
+  kBinary = -2,
+  kVarbinary = -3,
+  kLongvarbinary = -4,
+  kBigint = -5,
+  kTinyint = -6,
+  kBit = -7,
+  kWchar = -8,
+  kWvarchar = -9,
+  kUuid = -11,          // Provisional
+  kWlongvarchar = -10,  // Provisional
+  kMap = -16384,        // Provisional
+};
+
+// Datetime and interval subcodes share values. Interpret them according to
+// the corresponding XdbcDataType.
+enum class XdbcDatetimeSubcode : int16_t {
+  kUnknown = 0,
+  kYear = 1,
+  kDate = 1,
+  kTime = 2,
+  kMonth = 2,
+  kTimestamp = 3,
+  kDay = 3,
+  kTimeWithTimezone = 4,
+  kHour = 4,
+  kTimestampWithTimezone = 5,
+  kMinute = 5,
+  kSecond = 6,
+  kYearToMonth = 7,
+  kDayToHour = 8,
+  kDayToMinute = 9,
+  kDayToSecond = 10,
+  kHourToMinute = 11,
+  kHourToSecond = 12,
+  kMinuteToSecond = 13,
+  kIntervalYear = 101,
+  kIntervalMonth = 102,
+  kIntervalDay = 103,
+  kIntervalHour = 104,
+  kIntervalMinute = 105,
+  kIntervalSecond = 106,
+  kIntervalYearToMonth = 107,
+  kIntervalDayToHour = 108,
+  kIntervalDayToMinute = 109,
+  kIntervalDayToSecond = 110,
+  kIntervalHourToMinute = 111,
+  kIntervalHourToSecond = 112,
+  kIntervalMinuteToSecond = 113,
+};
+
+}  // namespace adbc::driver
+#endif  // __cplusplus
