@@ -22,8 +22,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
-	"math"
 	"strings"
 	"time"
 
@@ -772,59 +770,65 @@ func (c *connectionImpl) PrepareDriverInfo(ctx context.Context, infoCodes []adbc
 
 	// No error, go get the SqlInfo from the server
 	for i, endpoint := range info.Endpoint {
-		var responseMetadata *responseMetadataCollector
-		ctx, responseMetadata = withResponseMetadata(ctx)
-		var rdr *flight.Reader
-		rdr, err = doGetWithTracer(ctx, c.cl, endpoint, c.clientCache, c, c.timeouts)
-		if err != nil {
-			return adbcFromFlightStatusWithDetails(err, responseMetadata.snapshot(), nil, "GetInfo(DoGet): endpoint %d: %s", i, endpoint.Location)
-		}
+		err = func() error {
+			ctx, responseMetadata := withResponseMetadata(ctx)
+			rdr, err := doGetWithTracer(ctx, c.cl, endpoint, c.clientCache, c, c.timeouts)
+			if err != nil {
+				return adbcFromFlightStatusWithDetails(err, responseMetadata.snapshot(), nil, "GetInfo(DoGet): endpoint %d: %s", i, endpoint.Location)
+			}
 
-		for rdr.Next() {
-			rec := rdr.RecordBatch()
-			field := rec.Column(0).(*array.Uint32)
-			info := rec.Column(1).(*array.DenseUnion)
+			defer rdr.Release()
 
-			var adbcInfoCode adbc.InfoCode
-			for i := 0; i < int(rec.NumRows()); i++ {
+			for rdr.Next() {
+				rec := rdr.RecordBatch()
+				field := rec.Column(0).(*array.Uint32)
+				info := rec.Column(1).(*array.DenseUnion)
 
-				var found bool
-				idx := int(info.ValueOffset(i))
-				flightSqlInfoCode := flightsql.SqlInfo(field.Value(i))
-				for infocode := range adbcToFlightSQLInfo {
-					if adbcToFlightSQLInfo[infocode] == flightSqlInfoCode {
-						adbcInfoCode = infocode
-						found = true
-						break
+				var adbcInfoCode adbc.InfoCode
+				for i := 0; i < int(rec.NumRows()); i++ {
+
+					var found bool
+					idx := int(info.ValueOffset(i))
+					flightSqlInfoCode := flightsql.SqlInfo(field.Value(i))
+					for infocode := range adbcToFlightSQLInfo {
+						if adbcToFlightSQLInfo[infocode] == flightSqlInfoCode {
+							adbcInfoCode = infocode
+							found = true
+							break
+						}
 					}
-				}
 
-				// SqlInfo on the server that does not have an explicit mapping to ADBC is ignored
-				if !found {
-					continue
-				}
-
-				var v any
-				switch arr := info.Field(info.ChildID(i)).(type) {
-				case *array.String:
-					v = strings.Clone(arr.Value(idx))
-				case *array.Boolean:
-					v = arr.Value(idx)
-				default:
-					return adbc.Error{
-						Msg:  fmt.Sprintf("unsupported field_type %T for info_value", arr),
-						Code: adbc.StatusInvalidArgument,
+					// SqlInfo on the server that does not have an explicit mapping to ADBC is ignored
+					if !found {
+						continue
 					}
-				}
 
-				if err = driverInfo.RegisterInfoCode(adbcInfoCode, v); err != nil {
-					return err
+					var v any
+					switch arr := info.Field(info.ChildID(i)).(type) {
+					case *array.String:
+						v = strings.Clone(arr.Value(idx))
+					case *array.Boolean:
+						v = arr.Value(idx)
+					default:
+						return adbc.Error{
+							Msg:  fmt.Sprintf("[Flight SQL] unsupported field_type %T for info_value", arr),
+							Code: adbc.StatusInvalidArgument,
+						}
+					}
+
+					if err := driverInfo.RegisterInfoCode(adbcInfoCode, v); err != nil {
+						return err
+					}
 				}
 			}
-		}
 
-		if err = checkContext(rdr.Err(), ctx); err != nil {
-			return adbcFromFlightStatusWithDetails(err, responseMetadata.snapshot(), nil, "GetInfo(DoGet): endpoint %d: %s", i, endpoint.Location)
+			if err := checkContext(rdr.Err(), ctx); err != nil {
+				return adbcFromFlightStatusWithDetails(err, responseMetadata.snapshot(), nil, "GetInfo(DoGet): endpoint %d: %s", i, endpoint.Location)
+			}
+			return nil
+		}()
+		if err != nil {
+			return err
 		}
 	}
 
@@ -948,7 +952,7 @@ func (c *connectionImpl) GetObjectsDbSchemas(ctx context.Context, depth adbc.Obj
 	}
 
 	if err := checkContext(rdr.Err(), ctx); err != nil {
-		return nil, adbcFromFlightStatusWithDetails(err, header, trailer, "GetObjects(GetCatalogs)")
+		return nil, adbcFromFlightStatusWithDetails(err, header, trailer, "GetObjects(GetDBSchemas)")
 	}
 	return
 }
@@ -1065,62 +1069,38 @@ func (c *connectionImpl) GetTableSchema(ctx context.Context, catalog *string, db
 		return nil, adbcFromFlightStatusWithDetails(err, header, trailer, "GetTableSchema(GetTables)")
 	}
 
-	ctx, responseMetadata := withResponseMetadata(ctx)
-	var rdr *flight.Reader
-	rdr, err = doGetWithTracer(ctx, c.cl, info.Endpoint[0], c.clientCache, c, c.timeouts)
+	if len(info.Endpoint) == 0 {
+		return nil, adbc.Error{Code: adbc.StatusNotFound, Msg: "[Flight SQL] GetTableSchema could not find a table with a matching schema"}
+	}
+	rdr, err := c.readInfo(ctx, schema_ref.TablesWithIncludedSchema, info, c.timeouts)
 	if err != nil {
-		return nil, adbcFromFlightStatusWithDetails(err, responseMetadata.snapshot(), nil, "GetTableSchema(DoGet)")
+		return nil, err
 	}
 	defer rdr.Release()
 
-	var rec arrow.RecordBatch
-	rec, err = rdr.Read()
-	if err != nil {
-		if err == io.EOF {
-			return nil, adbc.Error{
-				Msg:  "No table found",
-				Code: adbc.StatusNotFound,
+	// GetTables accepts patterns, but GetTableSchema takes literal identifiers.
+	for rdr.Next() {
+		rec := rdr.RecordBatch()
+		catalogs := rec.Column(0).(*array.String)
+		schemas := rec.Column(1).(*array.String)
+		names := rec.Column(2).(*array.String)
+		for i := 0; i < names.Len(); i++ {
+			if names.Value(i) != tableName ||
+				(catalog != nil && (catalogs.IsNull(i) || catalogs.Value(i) != *catalog)) ||
+				(dbSchema != nil && (schemas.IsNull(i) || schemas.Value(i) != *dbSchema)) {
+				continue
 			}
-		}
-		return nil, adbcFromFlightStatusWithDetails(err, responseMetadata.snapshot(), nil, "GetTableSchema(DoGet)")
-	}
-
-	numRows := rec.NumRows()
-	switch {
-	case numRows == 0:
-		return nil, adbc.Error{
-			Code: adbc.StatusNotFound,
-		}
-	case numRows > math.MaxInt32:
-		return nil, adbc.Error{
-			Msg:  "[Flight SQL] GetTableSchema cannot handle tables with number of rows > 2^31 - 1",
-			Code: adbc.StatusNotImplemented,
-		}
-	}
-
-	var s *arrow.Schema
-	for i := 0; i < int(numRows); i++ {
-		currentTableName := rec.Column(2).(*array.String).Value(i)
-		if currentTableName == tableName {
-			// returned schema should be
-			//    0: catalog_name: utf8
-			//    1: db_schema_name: utf8
-			//    2: table_name: utf8 not null
-			//    3: table_type: utf8 not null
-			//    4: table_schema: bytes not null
-			schemaBytes := rec.Column(4).(*array.Binary).Value(i)
-			s, err = flight.DeserializeSchema(schemaBytes, c.db.Alloc)
+			schema, err = flight.DeserializeSchema(rec.Column(4).(*array.Binary).Value(i), c.db.Alloc)
 			if err != nil {
 				return nil, adbcFromFlightStatus(err, "GetTableSchema")
 			}
-			return s, nil
+			return schema, nil
 		}
 	}
-
-	return s, adbc.Error{
-		Msg:  "[Flight SQL] GetTableSchema could not find a table with a matching schema",
-		Code: adbc.StatusNotFound,
+	if err = checkContext(rdr.Err(), ctx); err != nil {
+		return nil, adbcFromFlightStatus(err, "GetTableSchema(DoGet)")
 	}
+	return nil, adbc.Error{Code: adbc.StatusNotFound, Msg: "[Flight SQL] GetTableSchema could not find a table with a matching schema"}
 }
 
 // GetTableTypes returns a list of the table types in the database.

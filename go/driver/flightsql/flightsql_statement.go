@@ -885,7 +885,11 @@ func (s *statement) ExecutePartitions(ctx context.Context) (*arrow.Schema, adbc.
 				break
 			}
 			// Back off before next poll
-			time.Sleep(backoff)
+			select {
+			case <-ctx.Done():
+				return nil, out, -1, checkContext(nil, ctx)
+			case <-time.After(backoff):
+			}
 			backoff *= 2
 			if backoff > 5000*time.Millisecond {
 				backoff = 5000 * time.Millisecond

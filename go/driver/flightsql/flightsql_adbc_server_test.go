@@ -2043,36 +2043,71 @@ func (server *MultiTableTestServer) GetFlightInfoTables(ctx context.Context, cmd
 		TotalBytes:       -1,
 	}
 
+	switch *cmd.GetTableNameFilterPattern() {
+	case "none":
+		info.Endpoint = nil
+		info.Schema = nil
+	case "later":
+		ticket, err := anypb.New(&flightproto.CommandGetTables{TableNameFilterPattern: proto.String("second"), IncludeSchema: true})
+		if err != nil {
+			return nil, err
+		}
+		data, err := proto.Marshal(ticket)
+		if err != nil {
+			return nil, err
+		}
+		info.Endpoint = append(info.Endpoint, &flight.FlightEndpoint{Ticket: &flight.Ticket{Ticket: data}})
+	}
 	return info, nil
 }
 
 func (server *MultiTableTestServer) DoGetTables(ctx context.Context, cmd flightsql.GetTables) (*arrow.Schema, <-chan flight.StreamChunk, error) {
 	bldr := array.NewRecordBuilder(server.Alloc, adbc.GetTableSchemaSchema)
 
-	bldr.Field(0).(*array.StringBuilder).AppendValues([]string{"", ""}, nil)
-	bldr.Field(1).(*array.StringBuilder).AppendValues([]string{"", ""}, nil)
-	bldr.Field(2).(*array.StringBuilder).AppendValues([]string{"tbl1", "tbl2"}, nil)
-	bldr.Field(3).(*array.StringBuilder).AppendValues([]string{"", ""}, nil)
-
-	sc1 := arrow.NewSchema([]arrow.Field{{Name: "a", Type: arrow.PrimitiveTypes.Int32, Nullable: true}}, nil)
-	sc2 := arrow.NewSchema([]arrow.Field{{Name: "b", Type: arrow.PrimitiveTypes.Int32, Nullable: true}}, nil)
-	buf1 := flight.SerializeSchema(sc1, server.Alloc)
-	buf2 := flight.SerializeSchema(sc2, server.Alloc)
-
-	bldr.Field(4).(*array.BinaryBuilder).AppendValues([][]byte{buf1, buf2}, nil)
 	defer bldr.Release()
-
-	rec := bldr.NewRecordBatch()
-
-	ch := make(chan flight.StreamChunk)
-	go func() {
-		defer close(ch)
-		ch <- flight.StreamChunk{
-			Data: rec,
-			Desc: nil,
-			Err:  nil,
+	ch := make(chan flight.StreamChunk, 4)
+	defer close(ch)
+	add := func(cat, db, table, field string) {
+		for i, value := range []string{cat, db, table, "TABLE"} {
+			col := bldr.Field(i).(*array.StringBuilder)
+			if value == "" {
+				col.AppendNull()
+			} else {
+				col.Append(value)
+			}
 		}
-	}()
+		sc := arrow.NewSchema([]arrow.Field{{Name: field, Type: arrow.PrimitiveTypes.Int32, Nullable: true}}, nil)
+		bldr.Field(4).(*array.BinaryBuilder).Append(flight.SerializeSchema(sc, server.Alloc))
+	}
+	send := func() { ch <- flight.StreamChunk{Data: bldr.NewRecordBatch()} }
+	switch *cmd.GetTableNameFilterPattern() {
+	case "error":
+		send()
+		ch <- flight.StreamChunk{Err: status.Error(codes.Unavailable, "stream failed")}
+	case "later":
+		send()
+	case "second":
+		add("cat", "db", "later", "last")
+		send()
+	case "batch":
+		send()
+		add("cat", "db", "other", "first")
+		send()
+		add("cat", "db", "batch", "last")
+		send()
+	case "t_%":
+		add("cat", "s_%", "t1x", "wrong_table")
+		add("cat", "s1x", "t_%", "wrong_schema")
+		add("other", "s_%", "t_%", "wrong_catalog")
+		add("", "s_%", "t_%", "null_catalog")
+		add("cat", "", "t_%", "null_schema")
+		add("cat", "s_%", "t_%", "exact")
+		send()
+	default:
+		add("", "", "tbl1", "a")
+		add("", "", "tbl2", "b")
+		send()
+	}
 	return adbc.GetTableSchemaSchema, ch, nil
 }
 
@@ -2091,6 +2126,45 @@ func (suite *MultiTableTests) TestGetTableSchema() {
 
 	expectedSchema := arrow.NewSchema([]arrow.Field{{Name: "b", Type: arrow.PrimitiveTypes.Int32, Nullable: true}}, nil)
 	suite.Equal(expectedSchema, actualSchema)
+}
+
+func (suite *MultiTableTests) TestGetTableSchemaExactMatch() {
+	schema, err := suite.cnxn.GetTableSchema(context.Background(), proto.String("cat"), proto.String("s_%"), "t_%")
+	suite.Require().NoError(err)
+	suite.Equal("exact", schema.Field(0).Name)
+}
+
+func (suite *MultiTableTests) TestGetTableSchemaLaterBatch() {
+	schema, err := suite.cnxn.GetTableSchema(context.Background(), nil, nil, "batch")
+	suite.Require().NoError(err)
+	suite.Equal("last", schema.Field(0).Name)
+}
+
+func (suite *MultiTableTests) TestGetTableSchemaLaterEndpoint() {
+	schema, err := suite.cnxn.GetTableSchema(context.Background(), nil, nil, "later")
+	suite.Require().NoError(err)
+	suite.Equal("last", schema.Field(0).Name)
+}
+
+func (suite *MultiTableTests) TestGetTableSchemaNoEndpoints() {
+	_, err := suite.cnxn.GetTableSchema(context.Background(), nil, nil, "none")
+	var e adbc.Error
+	suite.Require().ErrorAs(err, &e)
+	suite.Equal(adbc.StatusNotFound, e.Code)
+}
+
+func (suite *MultiTableTests) TestGetTableSchemaNotFound() {
+	_, err := suite.cnxn.GetTableSchema(context.Background(), nil, nil, "missing")
+	var e adbc.Error
+	suite.Require().ErrorAs(err, &e)
+	suite.Equal(adbc.StatusNotFound, e.Code)
+}
+
+func (suite *MultiTableTests) TestGetTableSchemaStreamError() {
+	_, err := suite.cnxn.GetTableSchema(context.Background(), nil, nil, "error")
+	var e adbc.Error
+	suite.Require().ErrorAs(err, &e)
+	suite.Equal(adbc.StatusIO, e.Code)
 }
 
 // ---- Session Option Tests --------------------
