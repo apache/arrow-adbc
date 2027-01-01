@@ -1387,6 +1387,52 @@ TEST_F(SqliteReaderTest, InferOneParamStream) {
   ASSERT_EQ(nullptr, reader.array->release);
 }
 
+TEST_F(SqliteReaderTest, BindSlicedStruct) {
+  // Regression test for https://github.com/apache/arrow-adbc/issues/5206
+  adbc_validation::StreamReader reader;
+  Handle<struct ArrowArrayStream> stream;
+  Handle<struct ArrowSchema> schema;
+  std::vector<struct ArrowArray> batches(3);
+
+  ASSERT_THAT(adbc_validation::MakeSchema(&schema.value, {{"", NANOARROW_TYPE_INT64},
+                                                          {"", NANOARROW_TYPE_STRING}}),
+              IsOkErrno());
+  ASSERT_THAT((adbc_validation::MakeBatch<int64_t, std::string>(
+                  &schema.value, &batches[0], /*error=*/nullptr, {1, 2, 3, 4, 5},
+                  {"a", "b", "c", std::nullopt, "e"})),
+              IsOkErrno());
+  // Slice only the struct, and not up to its end
+  batches[0].offset = 2;
+  batches[0].length = 2;
+
+  ASSERT_THAT((adbc_validation::MakeBatch<int64_t, std::string>(
+                  &schema.value, &batches[1], /*error=*/nullptr, {6, 7, 8, 9},
+                  {"f", "g", "h", "i"})),
+              IsOkErrno());
+  // Slice both the struct and one of its children
+  batches[1].offset = 1;
+  batches[1].length = 2;
+  batches[1].children[0]->offset = 1;
+  batches[1].children[0]->length = 3;
+
+  ASSERT_THAT((adbc_validation::MakeBatch<int64_t, std::string>(
+                  &schema.value, &batches[2], /*error=*/nullptr, {10}, {"j"})),
+              IsOkErrno());
+  adbc_validation::MakeStream(&stream.value, &schema.value, std::move(batches));
+
+  ASSERT_NO_FATAL_FAILURE(Bind(&stream.value));
+  ASSERT_NO_FATAL_FAILURE(Exec("SELECT ?, ?", /*infer_rows=*/5, &reader));
+
+  ASSERT_EQ(2, reader.schema->n_children);
+  ASSERT_NO_FATAL_FAILURE(reader.Next());
+  ASSERT_NO_FATAL_FAILURE(
+      CompareArray<int64_t>(reader.array_view->children[0], {3, 4, 8, 9, 10}));
+  ASSERT_NO_FATAL_FAILURE(CompareArray<std::string>(reader.array_view->children[1],
+                                                    {"c", std::nullopt, "g", "h", "j"}));
+  ASSERT_NO_FATAL_FAILURE(reader.Next());
+  ASSERT_EQ(nullptr, reader.array->release);
+}
+
 TEST_F(SqliteReaderTest, InferTypedParams) {
   adbc_validation::StreamReader reader;
   Handle<struct ArrowSchema> schema;

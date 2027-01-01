@@ -297,7 +297,8 @@ AdbcStatusCode InternalAdbcSqliteBinderBindNext(struct AdbcSqliteBinder* binder,
                                                 char* finished, struct AdbcError* error) {
   struct ArrowError arrow_error = {0};
   int status = 0;
-  while (!binder->array.release || binder->next_row >= binder->array.length) {
+  while (!binder->array.release ||
+         binder->next_row >= binder->array.offset + binder->array.length) {
     if (binder->array.release) {
       ArrowArrayViewReset(&binder->batch);
       binder->array.release(&binder->array);
@@ -333,7 +334,8 @@ AdbcStatusCode InternalAdbcSqliteBinderBindNext(struct AdbcSqliteBinder* binder,
       return ADBC_STATUS_INTERNAL;
     }
 
-    binder->next_row = 0;
+    // The offset of the struct itself also applies to its children
+    binder->next_row = binder->array.offset;
   }
 
   if (sqlite3_reset(stmt) != SQLITE_OK) {
