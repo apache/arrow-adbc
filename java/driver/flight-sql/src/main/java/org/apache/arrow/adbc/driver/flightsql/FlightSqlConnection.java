@@ -38,13 +38,22 @@ import org.apache.arrow.adbc.core.AdbcException;
 import org.apache.arrow.adbc.core.AdbcStatement;
 import org.apache.arrow.adbc.core.AdbcStatusCode;
 import org.apache.arrow.adbc.core.BulkIngestMode;
+import org.apache.arrow.adbc.core.TypedKey;
 import org.apache.arrow.adbc.sql.SqlQuirks;
 import org.apache.arrow.flight.CallOption;
+import org.apache.arrow.flight.CloseSessionRequest;
 import org.apache.arrow.flight.FlightCallHeaders;
 import org.apache.arrow.flight.FlightClient;
 import org.apache.arrow.flight.FlightEndpoint;
+import org.apache.arrow.flight.FlightRuntimeException;
+import org.apache.arrow.flight.FlightStatusCode;
+import org.apache.arrow.flight.GetSessionOptionsRequest;
 import org.apache.arrow.flight.HeaderCallOption;
 import org.apache.arrow.flight.Location;
+import org.apache.arrow.flight.SessionOptionValue;
+import org.apache.arrow.flight.SessionOptionValueFactory;
+import org.apache.arrow.flight.SetSessionOptionsRequest;
+import org.apache.arrow.flight.SetSessionOptionsResult;
 import org.apache.arrow.flight.Ticket;
 import org.apache.arrow.flight.auth2.BasicAuthCredentialWriter;
 import org.apache.arrow.flight.client.ClientCookieMiddleware;
@@ -117,6 +126,15 @@ public class FlightSqlConnection implements AdbcConnection {
                       new FlightSqlClient(client), callOptions);
                 });
     this.clientCache.put(location, this.client);
+  }
+
+  /**
+   * Returns the Flight SQL client associated with this connection.
+   *
+   * <p>The returned client is owned by this connection and should not be closed independently.
+   */
+  public FlightSqlClientWithCallOptions getClient() {
+    return client;
   }
 
   @Override
@@ -209,10 +227,96 @@ public class FlightSqlConnection implements AdbcConnection {
   }
 
   @Override
+  public <T> T getOption(TypedKey<T> key) throws AdbcException {
+    final String k = key.getKey();
+
+    if (k.equals(FlightSqlConnectionProperties.SESSION_OPTIONS)) {
+      if (key.getType() != String.class) {
+        return AdbcConnection.super.getOption(key);
+      }
+      return key.cast(FlightSqlSessionUtil.toJson(fetchSessionOptionsOrEmpty()));
+    }
+
+    final String prefix = FlightSqlSessionUtil.optionPrefix(k);
+    if (prefix == null) {
+      return AdbcConnection.super.getOption(key);
+    }
+    final String name = FlightSqlSessionUtil.optionName(k, prefix);
+    final Class<?> expectedType = FlightSqlSessionUtil.expectedType(key, prefix);
+    if (expectedType == null) {
+      return AdbcConnection.super.getOption(key);
+    }
+    return FlightSqlSessionUtil.getOption(key, name, expectedType, fetchSessionOptionsOrEmpty());
+  }
+
+  @Override
+  public <T> void setOption(TypedKey<T> key, T value) throws AdbcException {
+    final String k = key.getKey();
+
+    if (k.startsWith(FlightSqlConnectionProperties.SESSION_OPTION_ERASE_PREFIX)) {
+      final String name =
+          FlightSqlSessionUtil.optionName(
+              k, FlightSqlConnectionProperties.SESSION_OPTION_ERASE_PREFIX);
+      doSetSessionOption(name, SessionOptionValueFactory.makeEmptySessionOptionValue());
+      return;
+    }
+    if (k.equals(FlightSqlConnectionProperties.SESSION_OPTIONS)) {
+      throw AdbcException.notImplemented(
+          "[Flight SQL] adbc.flight.sql.session.options is read-only");
+    }
+
+    final String prefix = FlightSqlSessionUtil.optionPrefix(k);
+    if (prefix == null) {
+      AdbcConnection.super.setOption(key, value);
+      return;
+    }
+    final String name = FlightSqlSessionUtil.optionName(k, prefix);
+    if (value == null) {
+      throw invalidNullValue(k);
+    }
+    final Class<?> expectedType = FlightSqlSessionUtil.expectedType(key, prefix);
+    if (expectedType == null) {
+      AdbcConnection.super.setOption(key, value);
+      return;
+    }
+    if (!key.getType().isInstance(value)) {
+      throw invalidValueType(k, value, key.getType());
+    }
+    doSetSessionOption(name, FlightSqlSessionUtil.toFlightValue(name, expectedType, value));
+  }
+
+  private static AdbcException invalidNullValue(String key) {
+    return AdbcException.invalidArgument(
+        "[Flight SQL] null value not allowed for key: "
+            + key
+            + " - use adbc.flight.sql.session.optionerase.<name> to erase an option");
+  }
+
+  private static AdbcException invalidValueType(String key, Object value, Class<?> expectedType) {
+    return AdbcException.invalidArgument(
+        "[Flight SQL] invalid value type for key "
+            + key
+            + ": expected "
+            + expectedType.getSimpleName()
+            + ", got "
+            + value.getClass().getSimpleName());
+  }
+
+  @Override
   public void close() throws AdbcException {
-    clientCache.invalidateAll();
     try {
-      AutoCloseables.close(client, allocator);
+      AutoCloseables.close(
+          () -> {
+            try {
+              // Best-effort: the Go driver also ignores all errors closing the session.
+              client.closeSession(new CloseSessionRequest());
+            } catch (FlightRuntimeException e) {
+              // ignore
+            }
+          },
+          clientCache::invalidateAll,
+          client,
+          allocator);
     } catch (Exception e) {
       throw AdbcException.internal("[Flight SQL] Failed to close connection").withCause(e);
     }
@@ -221,6 +325,36 @@ public class FlightSqlConnection implements AdbcConnection {
   @Override
   public String toString() {
     return "FlightSqlConnection{" + "client=" + client + '}';
+  }
+
+  private Map<String, SessionOptionValue> fetchSessionOptionsOrEmpty() throws AdbcException {
+    try {
+      return client.getSessionOptions(new GetSessionOptionsRequest()).getSessionOptions();
+    } catch (FlightRuntimeException e) {
+      // Go also treats INVALID_ARGUMENT as "server doesn't support sessions" here.
+      if (e.status().code() == FlightStatusCode.UNIMPLEMENTED
+          || e.status().code() == FlightStatusCode.INVALID_ARGUMENT) {
+        return Collections.emptyMap();
+      }
+      throw FlightSqlDriverUtil.fromFlightException(e);
+    }
+  }
+
+  private void doSetSessionOption(String name, SessionOptionValue value) throws AdbcException {
+    final SetSessionOptionsResult result;
+    try {
+      result =
+          client.setSessionOptions(
+              new SetSessionOptionsRequest(Collections.singletonMap(name, value)));
+    } catch (FlightRuntimeException e) {
+      throw FlightSqlDriverUtil.fromFlightException(e);
+    }
+    if (result.hasErrors()) {
+      final SetSessionOptionsResult.Error err = result.getErrors().get(name);
+      final String errType = (err != null) ? err.value.name() : "UNKNOWN";
+      throw AdbcException.invalidArgument(
+          "[Flight SQL] Failed to set session option '" + name + "': " + errType);
+    }
   }
 
   /**
