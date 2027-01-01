@@ -773,26 +773,26 @@ AdbcStatusCode AdbcDatabaseInit(struct AdbcDatabase* database, struct AdbcError*
 
   INIT_ERROR(error, database);
   for (const auto& option : options) {
+    if (status != ADBC_STATUS_OK) break;
     status = database->private_driver->DatabaseSetOption(
         database, option.first.c_str(), option.second.c_str(), &driver_error.error);
-    if (status != ADBC_STATUS_OK) break;
   }
   for (const auto& option : bytes_options) {
+    if (status != ADBC_STATUS_OK) break;
     status = database->private_driver->DatabaseSetOptionBytes(
         database, option.first.c_str(),
         reinterpret_cast<const uint8_t*>(option.second.data()), option.second.size(),
         &driver_error.error);
-    if (status != ADBC_STATUS_OK) break;
   }
   for (const auto& option : int_options) {
+    if (status != ADBC_STATUS_OK) break;
     status = database->private_driver->DatabaseSetOptionInt(
         database, option.first.c_str(), option.second, &driver_error.error);
-    if (status != ADBC_STATUS_OK) break;
   }
   for (const auto& option : double_options) {
+    if (status != ADBC_STATUS_OK) break;
     status = database->private_driver->DatabaseSetOptionDouble(
         database, option.first.c_str(), option.second, &driver_error.error);
-    if (status != ADBC_STATUS_OK) break;
   }
 
   if (status != ADBC_STATUS_OK) {

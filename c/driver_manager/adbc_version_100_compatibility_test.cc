@@ -241,6 +241,36 @@ TEST_F(AdbcVersion, OldDriverQueuedOptionsAndErrorStatus) {
   EXPECT_THAT(AdbcDatabaseRelease(&database, &error), IsOkStatus(&error));
 }
 
+TEST_F(AdbcVersion, DatabaseInitReturnsFirstOptionError) {
+  // Regression test: there was a bug where a failed SetOption would get hidden if a later
+  // option succeeded due to checking the status at the wrong time
+  auto init = [](int version, void* raw_driver, AdbcError* error) -> AdbcStatusCode {
+    auto status = Version110OptionDriverInit(version, raw_driver, error);
+    if (status != ADBC_STATUS_OK) return status;
+
+    auto* driver = static_cast<AdbcDriver*>(raw_driver);
+    driver->DatabaseSetOption = [](AdbcDatabase*, const char*, const char*,
+                                   AdbcError*) -> AdbcStatusCode {
+      return ADBC_STATUS_INVALID_ARGUMENT;
+    };
+    driver->DatabaseSetOptionInt = [](AdbcDatabase*, const char*, int64_t,
+                                      AdbcError*) -> AdbcStatusCode {
+      return ADBC_STATUS_OK;
+    };
+    return ADBC_STATUS_OK;
+  };
+
+  adbc_validation::Handle<AdbcDatabase> database;
+  ASSERT_THAT(AdbcDatabaseNew(&database.value, &error), IsOkStatus(&error));
+  ASSERT_THAT(AdbcDriverManagerDatabaseSetInitFunc(&database.value, init, &error),
+              IsOkStatus(&error));
+  ASSERT_THAT(AdbcDatabaseSetOption(&database.value, "string", "bad", &error),
+              IsOkStatus(&error));
+  ASSERT_THAT(AdbcDatabaseSetOptionInt(&database.value, "integer", 42, &error),
+              IsOkStatus(&error));
+  EXPECT_EQ(AdbcDatabaseInit(&database.value, &error), ADBC_STATUS_INVALID_ARGUMENT);
+}
+
 TEST_F(AdbcVersion, Version110DriverDoesNotUseFallback) {
   ASSERT_THAT(AdbcLoadDriverFromInitFunc(&Version110OptionDriverInit, ADBC_VERSION_1_1_0,
                                          &driver, &error),
