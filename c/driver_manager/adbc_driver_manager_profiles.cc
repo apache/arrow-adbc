@@ -200,7 +200,7 @@ struct ProfileVisitor {
         return false;
       }
     }
-    return !error->message;
+    return true;
   }
 };
 

@@ -1645,6 +1645,34 @@ class ConnectionProfiles : public ::testing::Test {
   toml::table simple_profile;
 };
 
+TEST_F(ConnectionProfiles, FilesystemProfileNullError) {
+  const auto filepath = temp_dir / "profile.toml";
+  ASSERT_TRUE(std::ofstream(filepath) << simple_profile);
+
+  AdbcConnectionProfile profile = {};
+  ASSERT_THAT(AdbcProfileProviderFilesystem(filepath.string().c_str(), nullptr, &profile,
+                                            nullptr),
+              IsOkStatus());
+  ASSERT_NE(profile.release, nullptr);
+  profile.release(&profile);
+}
+
+TEST_F(ConnectionProfiles, FilesystemProfileStaleError) {
+  const auto filepath = temp_dir / "profile.toml";
+  ASSERT_TRUE(std::ofstream(filepath) << simple_profile);
+
+  AdbcConnectionProfile profile = {};
+  ASSERT_THAT(AdbcProfileProviderFilesystem("", nullptr, &profile, &error),
+              IsStatus(ADBC_STATUS_INVALID_ARGUMENT, &error));
+  ASSERT_NE(error.message, nullptr);
+
+  ASSERT_THAT(
+      AdbcProfileProviderFilesystem(filepath.string().c_str(), nullptr, &profile, &error),
+      IsOkStatus(&error));
+  ASSERT_NE(profile.release, nullptr);
+  profile.release(&profile);
+}
+
 TEST_F(ConnectionProfiles, SetProfileOption) {
   auto filepath = temp_dir / "profile.toml";
   toml::table profile = simple_profile;
